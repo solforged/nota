@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+"""Check a build of nota by running it.
+
+  conform.py <nota> [--repeat N] [-k TEXT]
+
+Each case gets an empty home of its own in America/New_York and never touches the real one.
+"""
+
+import argparse
+import difflib
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+ZONE = "America/New_York"
+HOST = socket.gethostname().split(".")[0]
+SAVE_ID = "s-[2-9a-hjkmnp-tv-z]{4}"
+CARD_ID = "c-[2-9a-hjkmnp-tv-z]{4}"
+SESSION = "01a29b86-1160-77ad-af85-42108798920e"
+SHORT = "01a29b86-1160"
+
+CASES = []
+Ran = namedtuple("Ran", "code out err")
+
+
+def case(check):
+    CASES.append(check)
+    return check
+
+
+class Failed(Exception):
+    pass
+
+
+def equal(got, want):
+    if got == want:
+        return
+    if isinstance(got, str) and isinstance(want, str):
+        lines = difflib.unified_diff(
+            want.splitlines(), got.splitlines(), "wanted", "got", lineterm=""
+        )
+        raise Failed("\n".join(lines) or f"wanted {want!r}\ngot    {got!r}")
+    raise Failed(f"wanted {want!r}\ngot    {got!r}")
+
+
+def includes(text, part):
+    if part not in text:
+        raise Failed(f"wanted {part!r} in\n{text}")
+
+
+def today():
+    return datetime.now(ZoneInfo(ZONE)).date()
+
+
+class Home:
+    def __init__(self, program, root):
+        self.program = program
+        self.root = root
+        self.log_dir = root / "wiki/data/log"
+        self.reviews_dir = root / "wiki/data/reviews"
+
+    def env(self, extra):
+        return {"HOME": str(self.root), "TZ": ZONE, "PATH": "/usr/bin:/bin", **extra}
+
+    def run(self, *args, stdin=None, **env):
+        done = subprocess.run(
+            [self.program, *args],
+            env=self.env(env),
+            input=stdin.encode() if isinstance(stdin, str) else stdin,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        return Ran(done.returncode, done.stdout.decode(), done.stderr.decode())
+
+    def prints(self, *args, stdin=None, **env):
+        ran = self.run(*args, stdin=stdin, **env)
+        equal((ran.code, ran.err), (0, ""))
+        return ran.out
+
+    def refuses(self, reason, *args, **env):
+        ran = self.run(*args, **env)
+        equal((ran.code, ran.out), (1, ""))
+        includes(ran.err, reason)
+
+    def misused(self, *args):
+        ran = self.run(*args)
+        equal((ran.code, ran.out), (2, ""))
+
+    def write(self, path, text, modified=None):
+        path = self.root / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text if isinstance(text, bytes) else text.encode())
+        if modified:
+            at = datetime.fromisoformat(modified).timestamp()
+            os.utime(path, (at, at))
+        return path
+
+    def log(self, *entries, file="other-2026-12.jsonl"):
+        text = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries)
+        self.write(self.log_dir / file, text)
+
+    def logged(self):
+        month = datetime.now(UTC).strftime("%Y-%m")
+        text = (self.log_dir / f"{HOST}-{month}.jsonl").read_text()
+        equal(text[-1], "\n")
+        entries = [json.loads(line) for line in text.splitlines()]
+        for entry in entries:
+            at = entry.pop("ts")
+            equal(at[-1], "Z")
+            age = datetime.now(UTC) - datetime.fromisoformat(at[:19] + "+00:00")
+            equal(timedelta(0) <= age < timedelta(minutes=1), True)
+        return entries
+
+    def reviewed(self):
+        month = datetime.now(UTC).strftime("%Y-%m")
+        text = (self.reviews_dir / f"{HOST}-{month}.jsonl").read_text()
+        equal(text[-1], "\n")
+        return [json.loads(line) for line in text.splitlines()]
+
+    def omp(self, *messages, session=SESSION, project="pinax"):
+        first = {"type": "session", "id": session, "cwd": f"/Users/x/src/{project}"}
+        return self.write(
+            f".omp/agent/sessions/-src-{project}/2026-12-22T02-13-04-480Z_{session}.jsonl",
+            lines(first, *messages),
+        )
+
+    def claude(self, *entries, session="7c42cbd8-2338-438b-a803-dfa58cf80ffb"):
+        return self.write(f".claude/projects/-x/{session}.jsonl", lines(*entries))
+
+    def antigravity(self, *entries, session="92c95616-0e68-445b-ba4c-f41714e8f392"):
+        logs = f".gemini/antigravity-cli/brain/{session}/.system_generated/logs"
+        return self.write(f"{logs}/transcript.jsonl", lines(*entries))
+
+
+def lines(*entries):
+    return "".join(
+        json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n" for e in entries
+    )
+
+
+def text(value):
+    return {"type": "text", "text": value}
+
+
+def said(role, at, *content):
+    blocks = [text(c) if isinstance(c, str) else c for c in content]
+    message = {"role": role, "content": blocks}
+    return {"type": "message", "timestamp": f"2026-12-22T{at}Z", "message": message}
+
+
+def name(id, meaning, ts="2026-12-22T05:00:00Z", host="h", **more):
+    return {
+        "id": id,
+        "ts": ts,
+        "host": host,
+        "by": "you",
+        "kind": "name",
+        "is": meaning,
+        **more,
+    }
+
+
+def save(id, what, ts="2026-12-22T05:00:00Z", state="open", **more):
+    entry = {"id": id, "ts": ts, "host": "h", "by": "you", "kind": "save", "what": what}
+    return {**entry, **more, "state": state}
+
+
+def card(id, prompt, answer, ts="2026-12-22T05:00:00Z", **more):
+    return {
+        "id": id,
+        "ts": ts,
+        "host": "h",
+        "by": "you",
+        "kind": "card",
+        "prompt": prompt,
+        "answer": answer,
+        **more,
+    }
+
+
+def entry(id, kind, by="you", **fields):
+    return {"id": id, "host": HOST, "by": by, "kind": kind, **fields}
+
+
+# The store
+
+
+@case
+def an_empty_store_has_nothing_waiting(home):
+    equal(home.prints(), "0 waiting, 0 saved in all, 0 names, 0 due / 0 cards\n")
+    equal(home.prints("name"), "")
+    equal(home.prints("card"), "")
+    equal(home.prints("reminder"), "")
+    equal(home.log_dir.exists(), False)
+
+
+@case
+def the_latest_line_wins_and_ties_go_to_the_later_host(home):
+    home.log(
+        name("Tern", "tied, later host", ts="2026-12-22T05:00:00.5Z", host="sigil"),
+        name("Tern", "older", ts="2026-12-22T05:00:00Z", host="zeta"),
+        file="a.jsonl",
+    )
+    home.log(
+        name("Tern", "tied", ts="2026-12-22T05:00:00.5Z", host="aster"), file="b.jsonl"
+    )
+    equal(home.prints("name", "Tern"), "- Tern: tied, later host\n")
+
+
+@case
+def a_damaged_line_is_reported_and_hides_nothing_else(home):
+    good = lines(save("s-0001", "obshchina"))
+    path = home.write(home.log_dir / "a.jsonl", '{"id":"s-\n\n' + good)
+    home.write(home.log_dir / "notes.txt", "not a log")
+    ran = home.run()
+    equal(
+        (ran.code, ran.out),
+        (
+            0,
+            "s-0001  2026-12-22  obshchina\n1 waiting, 1 saved in all, 0 names, 0 due / 0 cards\n",
+        ),
+    )
+    includes(ran.err, f"nota: skipped {path}:1: ")
+    equal(ran.err.count("\n"), 1)
+
+
+@case
+def the_vault_can_be_somewhere_else(home):
+    elsewhere = home.root / "elsewhere"
+    equal(
+        home.prints("name", "Tern", "--is", "Terminal.", NOTA_DIR=str(elsewhere)),
+        "Tern defined\n",
+    )
+    equal(len(list((elsewhere / "data/log").iterdir())), 1)
+    equal(home.prints("name"), "")
+    home.write("vault/data/log/a.jsonl", lines(name("clio", "A music library.")))
+    equal(
+        home.prints("name", MEMORY_DIR=str(home.root / "vault")),
+        "- clio: A music library.\n",
+    )
+    # NOTA_DIR takes precedence over MEMORY_DIR.
+    equal(
+        home.prints(
+            "name",
+            NOTA_DIR=str(elsewhere),
+            MEMORY_DIR=str(home.root / "vault"),
+        ),
+        "- Tern: Terminal.\n",
+    )
+
+
+@case
+def agents_saving_at_once_keep_every_line_whole(home):
+    count = 16
+    with ThreadPoolExecutor(count) as pool:
+        list(
+            pool.map(
+                lambda n: home.prints("save", f"item {n}", "--quote", "x" * 400),
+                range(count),
+            )
+        )
+    equal(
+        sorted(e["what"] for e in home.logged()),
+        sorted(f"item {n}" for n in range(count)),
+    )
+
+
+@case
+def memory_can_be_turned_off_by_either_env_var(home):
+    home.log(name("Tern", "Terminal."), save("s-0001", "obshchina"))
+    for key in ["NOTA_DISABLE", "MEMO_DISABLE"]:
+        equal(home.prints("rules", **{key: "1"}), "")
+        equal(home.prints("reminder", **{key: "1"}), "")
+        home.refuses("memory is off in this session", **{key: "1"})
+        home.refuses("memory is off in this session", "name", "Tern", **{key: "1"})
+
+
+# Names
+
+
+@case
+def a_name_is_defined_and_looked_up_by_any_spelling(home):
+    equal(home.prints("name", "clio", "--is", "A music library."), "clio defined\n")
+    equal(home.logged(), [entry("clio", "name", **{"is": "A music library."})])
+    home.prints(
+        "name", "clio", "--also", "muse", "--also", "κλειώ", "--see", "~/src/clio"
+    )
+    shown = "- clio: A music library. See ~/src/clio.\n"
+    equal(
+        home.prints("name", "MUSE", "meret", "κλειώ"),
+        shown + "- meret: not defined\n" + shown,
+    )
+
+
+@case
+def correcting_and_hiding_names(home):
+    home.log(name("clio", "Old.", also=["muse"], see="~/src/clio"))
+    equal(
+        home.prints("name", "Muse", "--is", "New.", "--also", "kleio"),
+        "clio defined\n",
+    )
+    equal(home.prints("name", "clio", "--gone"), "clio hidden\n")
+    equal(home.prints("name", "clio"), "- clio: not defined\n")
+    equal(home.prints("name"), "")
+
+
+@case
+def text_limits_and_single_line_normalization(home):
+    home.prints("name", "clio", "--is", " A\u00a0 music\n\u2003library\t. ")
+    equal(home.logged()[0]["is"], "A music library .")
+    home.prints("save", "ά" * 100)
+    home.refuses("is 202 bytes; the limit is 200", "save", "ά" * 101)
+    home.refuses(
+        "--why is 501 bytes; the limit is 500", "save", "x", "--why", "y" * 501
+    )
+    home.refuses(
+        "--quote is 501 bytes; the limit is 500", "save", "x", "--quote", "z" * 501
+    )
+
+
+# Saved items
+
+
+@case
+def a_saved_item_gets_an_id_tracks_session_and_transitions(home):
+    transcript = home.omp(
+        said("user", "02:20:00", "save this"), said("assistant", "02:21:00", "ok")
+    )
+    out = home.prints(
+        "save",
+        "obshchina",
+        "--why",
+        "Zasulich drafts",
+        PI_SESSION_ID=SESSION,
+        PI_SESSION_FILE=str(transcript),
+    )
+    equal(bool(re.fullmatch(f"{SAVE_ID} saved\n", out)), True)
+    save_id = out.split()[0]
+    logged = home.logged()
+    equal(logged[0]["by"], "agent")
+    equal(logged[0]["from"], f"{SHORT}:3")
+    equal(home.prints("save", save_id, "--later", "2027-01-04"), f"{save_id} changed\n")
+    equal(home.prints("save", save_id, "--done"), f"{save_id} changed\n")
+    includes(home.prints("open", save_id), f"{save_id}  {today()}  followed up\nobshchina\n")
+
+
+# Cards and FSRS reviews
+
+
+@case
+def cards_promote_edit_suspend_review_and_undo(home):
+    home.log(save("s-0001", "obshchina"))
+    out = home.prints(
+        "card",
+        "add",
+        "--prompt",
+        "What is obshchina?",
+        "--answer",
+        "Russian peasant commune",
+        "--deck",
+        "history",
+        "--notes",
+        "Discussed in Marx-Zasulich letters.",
+        "--promote",
+        "s-0001",
+    )
+    equal(bool(re.fullmatch(f"{CARD_ID} added\n", out)), True)
+    card_id = out.split()[0]
+
+    # Promoting marked the saved item done and linked the card back to it.
+    includes(home.prints("open", "s-0001"), "followed up\nobshchina\n")
+    opened = home.prints("open", card_id)
+    includes(opened, "new (due)\ndeck: history\nprompt: What is obshchina?\n")
+    includes(opened, "from: s-0001\n")
+
+    # Reminder mentions the due card.
+    equal(home.prints("reminder"), "1 card due (`nota review`).\n")
+
+    # Non-interactive review records FSRS event and schedules card out of due queue.
+    rated = home.prints("review", "--card", card_id, "--rate", "good")
+    includes(rated, f"{card_id} rated Good (next in ")
+    equal(home.prints("card", "list", "--due"), "")
+    includes(home.prints("card", "status"), "0 due, 1 active (0 new, 0 learning, 1 review, 0 mastered), 0 suspended, 1 reviewed today")
+    includes(home.prints("open", card_id), "stats: reps=1 lapses=0")
+
+    # Undo cancels the review cleanly and makes the card due again.
+    equal(home.prints("review", "--undo", card_id), f"{card_id} review undone\n")
+    includes(home.prints("card", "list", "--due"), f"{card_id}  [history]  new (due)")
+    equal(len(home.reviewed()), 2)
+
+    # Suspend hides card from default list and review; resume brings it back.
+    equal(home.prints("card", "edit", card_id, "--suspend"), f"{card_id} suspended\n")
+    equal(home.prints("card", "list"), "")
+    includes(home.prints("card", "list", "--all"), f"{card_id}  [history]  suspended")
+    home.refuses("is suspended", "review", "--card", card_id, "--rate", "good")
+    equal(home.prints("card", "edit", card_id, "--resume"), f"{card_id} resumed\n")
+    includes(home.prints("card", "list", "--due"), f"{card_id}  [history]  new (due)")
+
+
+@case
+def interactive_review_handles_reveal_rate_undo_and_quit(home):
+    home.log(
+        card("c-0001", "First prompt", "First answer", deck="latin"),
+        card("c-0002", "Second prompt", "Second answer", deck="latin"),
+    )
+    # Reveal card 1 -> rate 3 (good) -> on card 2 undo card 1 -> reveal card 1 -> rate 4 (easy) -> quit on card 2
+    out = home.prints("review", "--deck", "latin", stdin="\n3\nu\n\n4\nq\n")
+    includes(out, "First prompt")
+    includes(out, "First answer")
+    includes(out, "Undid last review of c-0001.")
+    includes(out, "Reviewed 1 cards.")
+    events = home.reviewed()
+    equal([e["op"] for e in events], ["review", "undo", "review"])
+    equal(events[2]["rating"], "easy")
+
+
+# Harnesses
+
+
+@case
+def rules_and_harness_wrapping(home):
+    home.log(
+        name("Tern", "x"),
+        name("clio", "x"),
+        name("GFS", "x", gone=True),
+        name("aster", "x"),
+    )
+    rules = home.prints("rules")
+    includes(rules, ": aster, clio, Tern. ")
+    includes(rules, "nota save")
+    includes(rules, "nota card add")
+    subagent = home.prints("rules", "--subagent")
+    includes(subagent, ": aster, clio, Tern. ")
+    equal("nota save" in subagent, False)
+    equal(
+        json.loads(home.prints("rules", "--harness", "claude")),
+        {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": rules}},
+    )
+    equal(
+        json.loads(home.prints("rules", "--harness", "agy")),
+        {"injectSteps": [{"systemMessage": {"systemMessage": rules}}]},
+    )
+
+
+# Search & open
+
+
+@case
+def search_covers_all_harnesses_notes_names_saves_and_cards(home):
+    home.omp(said("user", "05:00:00", "zebra omp"))
+    home.claude(
+        {
+            "type": "user",
+            "cwd": "/x/clio",
+            "timestamp": "2026-12-21T12:00:00Z",
+            "message": {"content": "zebra claude"},
+        },
+        {"type": "user", "isMeta": True, "message": {"content": "zebra meta"}},
+    )
+    home.antigravity(
+        {
+            "type": "USER_INPUT",
+            "created_at": "2026-12-20T12:00:00Z",
+            "content": "zebra antigravity",
+        }
+    )
+    note = home.write("wiki/notes/a.md", "# A\n\nA zebra note\n", "2026-12-19T12:00:00+00:00")
+    home.write("wiki/data/ignore.md", "zebra data")
+    home.write("wiki/.obsidian/a.md", "zebra hidden")
+    home.log(
+        name("ZebraTool", "A zebra tool."),
+        save("s-0001", "Read about zebra"),
+        card("c-0001", "What is a zebra?", "Striped equid"),
+    )
+    out = home.prints("find", "zebra")
+    includes(out, "nota find: 4 matches in 4 places\n")
+    includes(out, "- ZebraTool: A zebra tool.\n")
+    includes(out, "s-0001  2026-12-22  saved: Read about zebra\n")
+    includes(out, "c-0001  2026-12-22  card: What is a zebra?\n")
+    includes(out, f"{note}:3  2026-12-19  wiki  note\n    A zebra note\n")
+    equal("zebra data" in out, False)
+    equal("zebra hidden" in out, False)
+
+
+@case
+def open_handles_pointers_context_and_errors(home):
+    home.omp(
+        said("user", "02:20:00", "one"),
+        said("assistant", "02:21:00", "two"),
+        said("toolResult", "17:05:00", "three"),
+    )
+    out = home.prints("open", f"{SHORT}:3", "-C", "1")
+    includes(out, f"## {SHORT}:2  2026-12-21 21:20  you\none\n")
+    includes(out, f"## {SHORT}:3  2026-12-21 21:21  agent\ntwo\n")
+    includes(out, f"## {SHORT}:4  2026-12-22 12:05  tool output\nthree\n")
+    home.refuses("no session ffff here", "open", "ffff:1")
+    home.refuses("/x/a.md is a file; read it directly, at line 3", "open", "/x/a.md:3")
+    home.refuses("zebra is not a pointer, a saved item, a card, or a name", "open", "zebra")
+
+
+@case
+def broken_pipe_exits_cleanly(home):
+    home.log(*(name(f"name{n:04}", "x" * 150) for n in range(1000)))
+    with subprocess.Popen(
+        [home.program, "name"],
+        env=home.env({}),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as proc:
+        proc.stdout.close()
+        equal((proc.stderr.read(), proc.wait()), (b"", 0))
+
+
+def check(program, run):
+    while True:
+        day = today()
+        with tempfile.TemporaryDirectory(prefix="nota-conform-") as root:
+            try:
+                run(Home(program, Path(root)))
+                reason = None
+            except (Failed, subprocess.TimeoutExpired) as failure:
+                reason = str(failure)
+        if reason is None or today() == day:
+            return reason
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("program", type=Path)
+    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("-k", default="", metavar="TEXT")
+    args = parser.parse_args()
+    program = args.program.resolve(strict=True)
+    cases = [c for c in CASES if args.k in c.__name__]
+    if not cases:
+        sys.exit(f"no case has {args.k!r} in its name")
+
+    started, failed = time.monotonic(), {}
+    for _ in range(args.repeat):
+        for run in cases:
+            if reason := check(program, run):
+                failed.setdefault(run.__name__, []).append(reason)
+    for title, reasons in failed.items():
+        print(f"FAILED {title} ({len(reasons)} of {args.repeat})\n{reasons[0]}\n")
+    took = time.monotonic() - started
+    print(
+        f"{len(cases) - len(failed)} of {len(cases)} cases passed, {args.repeat}x in {took:.1f}s"
+    )
+    sys.exit(bool(failed))
+
+
+if __name__ == "__main__":
+    main()

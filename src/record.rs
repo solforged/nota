@@ -1,0 +1,628 @@
+//! Searches past local sessions and plain Markdown notes. Nothing is copied, summarized, or indexed.
+
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::iter;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+use anyhow::{Context, Result, bail};
+use jiff::Timestamp;
+use memchr::{memchr, memchr_iter, memrchr};
+use regex::bytes::{Regex, RegexBuilder};
+use serde_json::Value;
+
+/// First line of `nota find` output. Earlier searches are not evidence, so it also marks
+/// tool output to leave out.
+pub const FIND_HEADER: &str = "nota find:";
+
+const SNIPPET: usize = 240;
+const PER_SESSION: usize = 2;
+/// Enough of a session's ID to be unique: the whole timestamp of a UUIDv7.
+pub const ID_PREFIX: usize = 13;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Format {
+    Omp,
+    Claude,
+    Antigravity,
+    /// Plain Markdown notes inside the vault, one line at a time.
+    Note,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who {
+    You,
+    Agent,
+    Call,
+    Output,
+    Note,
+}
+
+impl Who {
+    pub fn label(self) -> &'static str {
+        match self {
+            Who::You => "you",
+            Who::Agent => "agent",
+            Who::Call => "tool call",
+            Who::Output => "tool output",
+            Who::Note => "note",
+        }
+    }
+
+    fn is_said(self) -> bool {
+        matches!(self, Who::You | Who::Agent | Who::Note)
+    }
+}
+
+pub struct Message {
+    pub at: Option<Timestamp>,
+    pub parts: Vec<(Who, String)>,
+}
+
+pub struct Hit {
+    pub pointer: String,
+    pub project: String,
+    pub at: Option<Timestamp>,
+    pub who: Who,
+    pub snippet: String,
+}
+
+pub struct Found {
+    /// The best hits, at most two from each session or file.
+    pub hits: Vec<Hit>,
+    pub total: usize,
+    pub sessions: usize,
+    /// How many of the words each hit has.
+    pub words: usize,
+}
+
+/// Where past sessions and Markdown notes are kept.
+pub struct Places {
+    pub home: PathBuf,
+    pub vault: PathBuf,
+}
+
+struct Source {
+    format: Format,
+    path: PathBuf,
+    /// The session's ID, or the note's path.
+    id: String,
+}
+
+fn children(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+}
+
+fn is_jsonl(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "jsonl")
+}
+
+fn stem(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn vault_notes(dir: &Path, is_root: bool, out: &mut Vec<PathBuf>) {
+    for path in children(dir) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        if is_root && matches!(name.as_ref(), "data" | "vocabulary" | "spool") {
+            continue;
+        }
+        if path.is_dir() {
+            vault_notes(&path, false, out);
+        } else if path.extension().is_some_and(|ext| ext == "md") {
+            out.push(path);
+        }
+    }
+}
+
+impl Places {
+    /// Subagents' own transcripts are left out; what they reported is in their parent's.
+    fn sessions(&self) -> Vec<Source> {
+        let mut out = Vec::new();
+        for path in children(&self.home.join(".omp/agent/sessions"))
+            .flat_map(|dir| children(&dir).collect::<Vec<_>>())
+        {
+            if is_jsonl(&path) {
+                let name = stem(&path);
+                let id = name.rsplit('_').next().unwrap_or(&name).to_string();
+                out.push(Source {
+                    format: Format::Omp,
+                    path,
+                    id,
+                });
+            }
+        }
+        for path in children(&self.home.join(".claude/projects"))
+            .flat_map(|dir| children(&dir).collect::<Vec<_>>())
+        {
+            if is_jsonl(&path) {
+                out.push(Source {
+                    format: Format::Claude,
+                    id: stem(&path),
+                    path,
+                });
+            }
+        }
+        for dir in children(&self.home.join(".gemini/antigravity-cli/brain")) {
+            let path = dir.join(".system_generated/logs/transcript.jsonl");
+            if path.exists() {
+                let id = dir
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                out.push(Source {
+                    format: Format::Antigravity,
+                    path,
+                    id,
+                });
+            }
+        }
+        out
+    }
+
+    fn notes(&self) -> Vec<Source> {
+        let mut notes = Vec::new();
+        vault_notes(&self.vault, true, &mut notes);
+        notes
+            .into_iter()
+            .map(|path| Source {
+                format: Format::Note,
+                id: path.display().to_string(),
+                path,
+            })
+            .collect()
+    }
+
+    /// Searches everything except the session asking, whose own words would match.
+    pub fn find(&self, words: &[String], asking: Option<&str>, limit: usize) -> Result<Found> {
+        let mut sources = self.sessions();
+        sources.retain(|source| asking.is_none_or(|id| source.id != id));
+        sources.extend(self.notes());
+        // Hits that sort the same stay in this order, so a search is deterministic.
+        sources.sort_unstable_by(|a, b| a.path.as_os_str().cmp(b.path.as_os_str()));
+
+        let mut hits = Vec::new();
+        let mut need = words.len();
+        while need > 0 {
+            hits = scan(&sources, &Finder::new(words, need)?);
+            if !hits.is_empty() {
+                break;
+            }
+            need -= 1;
+        }
+
+        // What was said beats what a tool printed; then newest first.
+        hits.sort_by(|a, b| b.who.is_said().cmp(&a.who.is_said()).then(b.at.cmp(&a.at)));
+        // Forked and resumed sessions repeat entries.
+        let mut seen = HashSet::new();
+        hits.retain(|hit| seen.insert((hit.at, hit.snippet.clone())));
+
+        let total = hits.len();
+        let session = |hit: &Hit| {
+            hit.pointer
+                .rsplit_once(':')
+                .map(|(id, _)| id.to_string())
+                .unwrap_or_default()
+        };
+        let mut shown: HashMap<String, usize> = HashMap::new();
+        for hit in &hits {
+            shown.entry(session(hit)).or_default();
+        }
+        let sessions = shown.len();
+        hits.retain(|hit| {
+            let count = shown.entry(session(hit)).or_default();
+            *count += 1;
+            *count <= PER_SESSION
+        });
+        hits.truncate(limit);
+        Ok(Found {
+            hits,
+            total,
+            sessions,
+            words: need,
+        })
+    }
+
+    /// The message a pointer names, with `around` messages on each side.
+    pub fn open(&self, id: &str, line: usize, around: usize) -> Result<Vec<(usize, Message)>> {
+        let mut matching = self.sessions();
+        matching.retain(|source| source.id.starts_with(id));
+        let source = match matching.as_slice() {
+            [source] => source,
+            [] => bail!("no session {id} here"),
+            _ => bail!(
+                "{} sessions start with {id}; use more of the ID",
+                matching.len()
+            ),
+        };
+        let text =
+            fs::read(&source.path).with_context(|| format!("reading {}", source.path.display()))?;
+        let lines: Vec<&[u8]> = text.split(|&b| b == b'\n').collect();
+        let at = |index: usize| message(source.format, lines[index]).map(|m| (index + 1, m));
+
+        // A saved item points at the last line written, which may not be a message.
+        let here = line.min(lines.len());
+        let mut messages: Vec<_> = (0..here).rev().filter_map(at).take(around + 1).collect();
+        messages.reverse();
+        messages.extend((here..lines.len()).filter_map(at).take(around));
+        if messages.is_empty() {
+            bail!("nothing was said by line {line} of {id}");
+        }
+        Ok(messages)
+    }
+}
+
+/// Finds text that has at least `need` of the words, in any order.
+struct Finder {
+    /// Longest first, because fewer lines have them.
+    words: Vec<Regex>,
+    need: usize,
+    /// Any of the longest words, enough that a line without one lacks too many.
+    lead: Regex,
+}
+
+impl Finder {
+    fn new(words: &[String], need: usize) -> Result<Self> {
+        let mut words: Vec<String> = words.iter().map(|word| regex::escape(word)).collect();
+        words.sort_by_key(|word| Reverse(word.len()));
+        let build = |pattern: &str| {
+            RegexBuilder::new(pattern)
+                .case_insensitive(true)
+                .unicode(false)
+                .build()
+        };
+        Ok(Finder {
+            lead: build(&words[..=words.len() - need].join("|"))?,
+            words: words
+                .iter()
+                .map(|word| build(word))
+                .collect::<Result<_, _>>()?,
+            need,
+        })
+    }
+
+    fn matches(&self, text: &[u8]) -> bool {
+        let mut spare = self.words.len() - self.need;
+        for word in &self.words {
+            if !word.is_match(text) {
+                if spare == 0 {
+                    return false;
+                }
+                spare -= 1;
+            }
+        }
+        true
+    }
+
+    fn lines<'a>(&'a self, text: &'a [u8]) -> impl Iterator<Item = (usize, &'a [u8])> {
+        let (mut start, mut number) = (0, 0);
+        iter::from_fn(move || {
+            if start > text.len() {
+                return None;
+            }
+            let found = self.lead.find_at(text, start)?;
+            let skipped = &text[start..found.start()];
+            number += memchr_iter(b'\n', skipped).count() + 1;
+            let from = memrchr(b'\n', skipped).map_or(start, |at| start + at + 1);
+            let to = memchr(b'\n', &text[found.end()..]).map_or(text.len(), |at| found.end() + at);
+            start = to + 1;
+            Some((number, &text[from..to]))
+        })
+        .filter(|(_, line)| self.matches(line))
+    }
+
+    fn places(&self, text: &[u8]) -> Vec<(usize, usize)> {
+        let mut places = Vec::new();
+        for (index, word) in self.words.iter().enumerate() {
+            let mut from = 0;
+            while let Some(found) = word.find_at(text, from) {
+                places.push((found.start(), index));
+                from = found.start() + 1;
+            }
+        }
+        places.sort_unstable();
+        places
+    }
+}
+
+fn scan(sources: &[Source], finder: &Finder) -> Vec<Hit> {
+    let next = AtomicUsize::new(0);
+    let hits = Mutex::new(Vec::new());
+    let workers = thread::available_parallelism().map_or(4, usize::from);
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(source) = sources.get(index) else {
+                        break;
+                    };
+                    let found = scan_source(source, finder);
+                    if !found.is_empty() {
+                        hits.lock().unwrap().push((index, found));
+                    }
+                }
+            });
+        }
+    });
+    let mut hits = hits.into_inner().unwrap();
+    hits.sort_unstable_by_key(|(index, _)| *index);
+    hits.into_iter().flat_map(|(_, found)| found).collect()
+}
+
+fn scan_source(source: &Source, finder: &Finder) -> Vec<Hit> {
+    let Ok(text) = fs::read(&source.path) else {
+        return Vec::new();
+    };
+    let mut hits = Vec::new();
+    let mut project = None;
+    for (number, line) in finder.lines(&text) {
+        let Some(message) = message(source.format, line) else {
+            continue;
+        };
+        for (who, part) in message.parts {
+            if part.starts_with(FIND_HEADER) || !finder.matches(part.as_bytes()) {
+                continue;
+            }
+            let id = match source.format {
+                Format::Note => source.id.as_str(),
+                _ => source.id.get(..ID_PREFIX).unwrap_or(&source.id),
+            };
+            hits.push(Hit {
+                pointer: format!("{id}:{number}"),
+                project: project
+                    .get_or_insert_with(|| project_of(source.format, &text))
+                    .clone(),
+                at: message.at.or_else(|| {
+                    fs::metadata(&source.path)
+                        .ok()?
+                        .modified()
+                        .ok()?
+                        .try_into()
+                        .ok()
+                }),
+                who,
+                snippet: snippet(finder, &part),
+            });
+        }
+    }
+    hits
+}
+
+fn project_of(format: Format, text: &[u8]) -> String {
+    const KEY: &[u8] = b"\"cwd\":\"";
+    match format {
+        Format::Note => "wiki".into(),
+        Format::Antigravity => "antigravity".into(),
+        Format::Omp | Format::Claude => text
+            .windows(KEY.len())
+            .position(|window| window == KEY)
+            .map(|at| &text[at + KEY.len()..])
+            .and_then(|rest| rest.split(|&b| b == b'"').next())
+            .map(|cwd| {
+                String::from_utf8_lossy(cwd)
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .unwrap_or_default(),
+    }
+}
+
+fn snippet(finder: &Finder, text: &str) -> String {
+    let places = finder.places(text.as_bytes());
+    let words_from = |index: usize| {
+        let end = places[index].0 + SNIPPET * 2 / 3;
+        let near = places[index..].iter().take_while(|(at, _)| *at < end);
+        near.map(|(_, word)| word).collect::<HashSet<_>>().len()
+    };
+    let best = (0..places.len().min(500))
+        .rev()
+        .max_by_key(|&index| words_from(index))
+        .map_or(0, |index| places[index].0);
+    let start = text.floor_char_boundary(best.saturating_sub(SNIPPET / 3));
+    let end = text.ceil_char_boundary((start + SNIPPET).min(text.len()));
+    let line = text[start..end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (before, after) = (
+        if start > 0 { "…" } else { "" },
+        if end < text.len() { "…" } else { "" },
+    );
+    format!("{before}{line}{after}")
+}
+
+fn message(format: Format, line: &[u8]) -> Option<Message> {
+    if format == Format::Note {
+        let text = String::from_utf8_lossy(line).trim().to_string();
+        return (!text.is_empty()).then(|| Message {
+            at: None,
+            parts: vec![(Who::Note, text)],
+        });
+    }
+    let entry: Value = serde_json::from_slice(line).ok()?;
+    let time = |key: &str| entry[key].as_str().and_then(|text| text.parse().ok());
+    let (at, parts) = match format {
+        Format::Omp => {
+            let said = &entry["message"];
+            let who = match said["role"].as_str()? {
+                "user" => Who::You,
+                "assistant" => Who::Agent,
+                "toolResult" => Who::Output,
+                _ => return None,
+            };
+            (time("timestamp"), blocks(who, &said["content"]))
+        }
+        Format::Claude => {
+            let who = match entry["type"].as_str()? {
+                "user" if entry["isMeta"] != true => Who::You,
+                "assistant" => Who::Agent,
+                _ => return None,
+            };
+            (time("timestamp"), blocks(who, &entry["message"]["content"]))
+        }
+        Format::Antigravity => {
+            let who = match entry["type"].as_str()? {
+                "USER_INPUT" => Who::You,
+                "PLANNER_RESPONSE" => Who::Agent,
+                "GENERIC" => Who::Output,
+                _ => return None,
+            };
+            let mut parts = blocks(who, &entry["content"]);
+            parts.extend(
+                entry["tool_calls"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|call| tool_call(call, "args")),
+            );
+            (time("created_at"), parts)
+        }
+        Format::Note => unreachable!("handled above"),
+    };
+    (!parts.is_empty()).then_some(Message { at, parts })
+}
+
+fn blocks(who: Who, content: &Value) -> Vec<(Who, String)> {
+    if let Some(text) = content.as_str() {
+        return vec![(who, text.to_string())];
+    }
+    let block = |block: &Value| match block["type"].as_str()? {
+        "text" => Some((who, block["text"].as_str()?.to_string())),
+        "toolCall" => Some(tool_call(block, "arguments")),
+        "tool_use" => Some(tool_call(block, "input")),
+        "tool_result" => {
+            let texts: Vec<_> = blocks(Who::Output, &block["content"])
+                .into_iter()
+                .map(|(_, text)| text)
+                .collect();
+            (!texts.is_empty()).then(|| (Who::Output, texts.join("\n")))
+        }
+        _ => None,
+    };
+    content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(block)
+        .collect()
+}
+
+fn tool_call(call: &Value, arguments: &str) -> (Who, String) {
+    fn strings(value: &Value, out: &mut String) {
+        match value {
+            Value::String(text) => {
+                out.push('\n');
+                out.push_str(text);
+            }
+            Value::Array(items) => items.iter().for_each(|item| strings(item, out)),
+            Value::Object(fields) => fields.values().for_each(|field| strings(field, out)),
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+    let mut text = call["name"].as_str().unwrap_or_default().to_string();
+    strings(&call[arguments], &mut text);
+    (Who::Call, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn places(name: &str, sessions: &[(&str, &str)]) -> Places {
+        let home = std::env::temp_dir().join(format!("nota-record-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        for (path, text) in sessions {
+            let path = home.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        Places {
+            vault: home.join("wiki"),
+            home,
+        }
+    }
+
+    fn words(text: &str) -> Vec<String> {
+        text.split(' ').map(String::from).collect()
+    }
+
+    const OMP: &str = ".omp/agent/sessions/-src-pinax/2026-12-22T02-13-04-480Z_01a29b86-1160-77ad-af85-42108798920e.jsonl";
+    const OMP_TEXT: &str = r#"{"type":"session","id":"01a29b86-1160","cwd":"/Users/x/src/pinax"}
+{"type":"message","timestamp":"2026-12-22T02:20:00Z","message":{"role":"user","content":[{"type":"text","text":"Keep the siglum on the holder"}]}}
+{"type":"message","timestamp":"2026-12-22T02:21:00Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"siglum holder secret"},{"type":"toolCall","name":"bash","arguments":{"command":"rg siglum"}}]}}
+{"type":"message","timestamp":"2026-12-22T02:22:00Z","message":{"role":"toolResult","content":[{"type":"text","text":"siglum: Option<String> // holder"}]}}
+{"type":"message","timestamp":"2026-12-22T02:23:00Z","message":{"role":"toolResult","content":[{"type":"text","text":"nota find: siglum holder"}]}}
+"#;
+
+    #[test]
+    fn what_was_said_comes_before_tool_output_and_thinking_stays_private() {
+        let found = places("said", &[(OMP, OMP_TEXT)])
+            .find(&words("SIGLUM holder"), None, 10)
+            .unwrap();
+        let hits: Vec<_> = found
+            .hits
+            .iter()
+            .map(|hit| (hit.pointer.as_str(), hit.who, hit.project.as_str()))
+            .collect();
+        assert_eq!(
+            hits,
+            [
+                ("01a29b86-1160:2", Who::You, "pinax"),
+                ("01a29b86-1160:4", Who::Output, "pinax")
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_antigravity_and_notes_are_searched_while_data_is_skipped() {
+        let claude = r#"{"type":"user","cwd":"/x/clio","timestamp":"2026-12-20T00:00:00Z","message":{"content":"zebra one"}}
+{"type":"user","timestamp":"2026-12-20T00:00:01Z","message":{"content":[{"type":"tool_result","content":[{"type":"text","text":"zebra two"}]}]}}"#;
+        let agy = r#"{"type":"PLANNER_RESPONSE","created_at":"2026-12-19T00:00:00Z","tool_calls":[{"name":"run","args":{"CommandLine":"zebra three"}}]}"#;
+        let found = places(
+            "others",
+            &[
+                (
+                    ".claude/projects/-x/7c42cbd8-2338-438b-a803-dfa58cf80ffb.jsonl",
+                    claude,
+                ),
+                (
+                    ".gemini/antigravity-cli/brain/92c95616-0e68-445b-ba4c-f41714e8f392/.system_generated/logs/transcript.jsonl",
+                    agy,
+                ),
+                ("wiki/notes/a.md", "# A\n\nA zebra note"),
+                ("wiki/data/ignore.md", "zebra data"),
+                ("wiki/.obsidian/ignore.md", "zebra hidden"),
+            ],
+        )
+        .find(&words("zebra"), None, 10)
+        .unwrap();
+        let mut who: Vec<_> = found.hits.iter().map(|hit| hit.who.label()).collect();
+        who.sort_unstable();
+        assert_eq!(who, ["note", "tool call", "tool output", "you"]);
+    }
+
+    #[test]
+    fn a_snippet_can_cut_anywhere_in_greek() {
+        let text = "ὑπόμνημα ".repeat(60) + "zebra" + &" ὑπόμνημα".repeat(60);
+        let cut = snippet(&Finder::new(&words("zebra"), 1).unwrap(), &text);
+        assert!(cut.contains("zebra") && cut.starts_with('…') && cut.ends_with('…'));
+    }
+}

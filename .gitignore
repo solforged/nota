@@ -1,0 +1,6 @@
+/target
+/.direnv
+/.local
+__pycache__/
+*.pyc
+.DS_Store
