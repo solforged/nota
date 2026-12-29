@@ -454,7 +454,7 @@ fn rules(entries: &Entries, subagent: bool) -> String {
     out
 }
 
-const MAIN_AGENT_RULES: &str = r#"- Had to find out what some other name means? Add this to a step you're already taking: `nota name <name> --is "<what it is>"`. Skip names a model would already know.
+const MAIN_AGENT_RULES: &str = r#"- When you encounter an unlisted local proper noun (a host, personal repo, custom tool, or cross-project term a fresh model wouldn't know or would misread), define it while piggybacking on a shell step you're already running: `nota name <name> --is "<one-line meaning>"`. Never add repo-internal symbols, flags, or filenames.
 - Asked to save something for later? Do that the same way: `nota save "<what>" --why "<their reason>"`. Save only what the user asks you to.
 - Asked to make a flash card? Use `nota card add --prompt "<prompt>" --answer "<answer>"` (optionally `--deck "<deck>"`).
 - The user may be shown a saved item or due-card count when a session starts; you aren't. If they mention a saved item, `nota` lists what's waiting. Then `nota save <id>` with `--done`, `--drop`, or `--later <date>` (in three days, unless they say).
