@@ -19,18 +19,33 @@ use serde_json::Value;
 /// tool output to leave out.
 pub const FIND_HEADER: &str = "nota find:";
 
+/// Marker embedded in automated wiki-compiler prompts so `nota digest` skips
+/// the compiler's own sessions and never feeds them back into itself.
+pub const COMPILE_MARKER: &str = "<!-- nota-compile -->";
+
 const SNIPPET: usize = 240;
 const PER_SESSION: usize = 2;
 /// Enough of a session's ID to be unique: the whole timestamp of a UUIDv7.
 pub const ID_PREFIX: usize = 13;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Format {
+pub enum Format {
     Omp,
     Claude,
     Antigravity,
     /// Plain Markdown notes inside the vault, one line at a time.
     Note,
+}
+
+impl Format {
+    pub fn label(self) -> &'static str {
+        match self {
+            Format::Omp => "omp",
+            Format::Claude => "claude",
+            Format::Antigravity => "antigravity",
+            Format::Note => "note",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,11 +101,21 @@ pub struct Places {
     pub vault: PathBuf,
 }
 
-struct Source {
-    format: Format,
-    path: PathBuf,
+pub struct Source {
+    pub format: Format,
+    pub path: PathBuf,
     /// The session's ID, or the note's path.
-    id: String,
+    pub id: String,
+}
+
+pub struct ExtractedSession {
+    pub id: String,
+    pub harness: &'static str,
+    pub project: String,
+    pub total_lines: usize,
+    pub last_ts: Option<Timestamp>,
+    pub turns: Vec<(Who, String)>,
+    pub is_compiler_session: bool,
 }
 
 fn children(dir: &Path) -> impl Iterator<Item = PathBuf> {
@@ -186,6 +211,78 @@ impl Places {
                 path,
             })
             .collect()
+    }
+
+    pub fn session_sources(&self) -> Vec<Source> {
+        let mut sources = self.sessions();
+        sources.sort_unstable_by(|a, b| a.path.as_os_str().cmp(b.path.as_os_str()));
+        sources
+    }
+
+    /// Extracts conversational user/assistant turns written strictly after `after_line`
+    /// (1-indexed), skipping tool dumps, thinking blocks, `nota find:` echoes, and
+    /// compiler self-sessions carrying `COMPILE_MARKER`.
+    pub fn extract_session_since(
+        &self,
+        source: &Source,
+        after_line: usize,
+    ) -> Result<ExtractedSession> {
+        let bytes =
+            fs::read(&source.path).with_context(|| format!("reading {}", source.path.display()))?;
+        let raw_lines: Vec<&[u8]> = bytes
+            .split(|&b| b == b'\n')
+            .filter(|line| !line.is_empty())
+            .collect();
+        let total_lines = raw_lines.len();
+        let project = project_of(source.format, &bytes);
+
+        let is_compiler_session = bytes
+            .windows(COMPILE_MARKER.len())
+            .any(|window| window == COMPILE_MARKER.as_bytes());
+        if is_compiler_session || total_lines <= after_line {
+            return Ok(ExtractedSession {
+                id: source.id.clone(),
+                harness: source.format.label(),
+                project,
+                total_lines,
+                last_ts: None,
+                turns: Vec::new(),
+                is_compiler_session,
+            });
+        }
+
+        let mut turns = Vec::new();
+        let mut last_ts: Option<Timestamp> = None;
+        for line in &raw_lines[after_line..] {
+            let Some(msg) = message(source.format, line) else {
+                continue;
+            };
+            if let Some(at) = msg.at {
+                last_ts = Some(last_ts.map_or(at, |prev| prev.max(at)));
+            }
+            for (who, text) in msg.parts {
+                if !matches!(who, Who::You | Who::Agent) {
+                    continue;
+                }
+                if text.starts_with(FIND_HEADER) {
+                    continue;
+                }
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    turns.push((who, trimmed.to_string()));
+                }
+            }
+        }
+
+        Ok(ExtractedSession {
+            id: source.id.clone(),
+            harness: source.format.label(),
+            project,
+            total_lines,
+            last_ts,
+            turns,
+            is_compiler_session: false,
+        })
     }
 
     /// Searches everything except the session asking, whose own words would match.

@@ -1,9 +1,9 @@
 [package]
 name = "nota"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
-description = "Names, saved items, FSRS cards, and past sessions, for one person and their agents"
+description = "Personal memory and OKF v0.3 LLM-wiki CLI for one person and their agents"
 
 [[bin]]
 name = "nota"

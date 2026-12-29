@@ -1,46 +1,41 @@
 # Nota
 
-Personal memory for one person and the coding agents they work with: local names, explicit saved items, FSRS-4.5 flash cards, and live search across past sessions and plain Markdown notes.
+Personal memory and OKF v0.3 LLM-wiki tooling for one person and the agents they work with: conflict-free append logs (`name`, `log`, `save`, `card`), FSRS-4.5 flash cards, live transcript search, scrubbed cross-host session digests, deterministic Markdown rendering (`daily/`, `entities/glossary.md`, `index.md`), and structural OKF v0.3 validation.
 
-Everything lives in one Obsidian-Sync-backed folder (`~/wiki`, overrideable with `NOTA_DIR` or `MEMORY_DIR`) with zero database, zero background indexer, and zero automated transcript summarization.
-
-## Vault layout
-
-```text
-~/wiki/
-├── data/
-│   ├── log/<host>-YYYY-MM.jsonl      # append-only names, saved items, and cards
-│   └── reviews/<host>-YYYY-MM.jsonl  # append-only FSRS-4.5 review and undo events
-└── **/*.md                           # plain Obsidian Markdown notes
-```
-
-Each host only ever appends to its own monthly JSONL files, so `obsidian-headless` (`ob`) with `unsupported` file types syncs structured state across hosts without merge conflicts. Raw agent transcripts stay local to the machine that created them.
+Everything lives in one Obsidian-Sync-backed folder (`~/wiki`, overrideable with `NOTA_DIR` or `MEMORY_DIR`) with zero database and zero external runtime dependencies.
 
 ## Commands
 
 ```sh
-nota                                          # waiting saved items and summary counts
-nota name                                     # list every defined name
-nota name tern clio                           # look up one or more names
-nota name aster --is "Second Mac, a laptop."  # define or update a name
-nota name aster --gone                        # hide a name
+nota                                              # waiting saved items and summary counts
+nota name                                         # list every defined name
+nota name tern clio                               # look up one or more names
+nota name aster --is "Second Mac, a laptop."      # define or update a name
+nota name aster --gone                            # hide a name
 
-nota save "obshchina" --why "Zasulich drafts" # save something for later
-nota save s-c24w --done                       # or --drop, --open, --later 2027-01-04
+nota log "Unified fleet on nix-config" --tag nix  # record a high-signal milestone
+nota log [--date 2026-12-29] [--limit 20]         # list recent milestones
+
+nota save "obshchina" --why "Zasulich drafts"     # save something for later
+nota save s-c24w --done                           # or --drop, --open, --later 2027-01-04
 
 nota card add --prompt "…" --answer "…" --deck greek
 nota card list [--deck greek] [--due] [--all]
-nota card edit c-7k2m --suspend               # or --resume, --prompt, --answer, --deck
+nota card edit c-7k2m --suspend                   # or --resume, --prompt, --answer, --deck
 nota card status [--deck greek]
-nota review [--deck greek] [--limit 20]       # interactive FSRS-4.5 review session
-nota review --card c-7k2m --rate good         # non-interactive single rating
-nota review --undo c-7k2m                     # undo the latest review for a card
+nota review [--deck greek] [--limit 20]           # interactive FSRS-4.5 review session
+nota review --card c-7k2m --rate good             # non-interactive single rating
+nota review --undo c-7k2m                         # undo the latest review for a card
 
-nota find porson license                      # search sessions, notes, names, saves, cards
-nota open 01a29b86-1160:216 -C 2              # open a transcript pointer, save, card, or name
+nota digest                                       # extract scrubbed local session digests
+nota render                                       # render daily/, entities/glossary.md, and index.md
+nota check [--strict]                             # validate OKF v0.3 frontmatter, links, and trust
+
+nota find porson license                          # search sessions, notes, logs, names, saves, cards
+nota open 01a29b86-1160:216 -C 2                  # open a pointer, save, log, card, or name
 ```
 
-Harnesses call hidden `nota rules` and `nota reminder`. Set `NOTA_DISABLE=1` (or `MEMO_DISABLE=1`) to disable `nota` in a session.
+Harnesses call hidden `nota rules [--mode auto|thin|rich] [--subagent] [--harness claude|agy]` and `nota reminder`. The single-host background compiler calls hidden `nota compile-pack` and `nota compile-finish`. Set `NOTA_DISABLE=1` (or `MEMO_DISABLE=1`) to disable `nota` in a session.
 
 ## Development
 

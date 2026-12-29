@@ -1,0 +1,1571 @@
+//! OKF v0.3 frontmatter parsing, structural validation, deterministic Markdown
+//! rendering (`daily/`, `entities/glossary.md`, `index.md`), and thin/rich wake
+//! context assembly.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use jiff::{Timestamp, civil::Date, tz::TimeZone};
+
+use crate::store::{Entries, Entry, Log, Name};
+
+pub const CONCEPT_DIRS: &[(&str, &str)] = &[
+    ("projects", "Projects"),
+    ("concepts", "Concepts"),
+    ("entities", "Entities"),
+    ("investigations", "Investigations"),
+    ("interests", "Interests"),
+];
+
+const USER_SNAPSHOT_MAX: usize = 1_200;
+const NOW_MAX: usize = 1_500;
+const INDEX_MAX: usize = 3_000;
+const DAILY_RICH_MAX: usize = 2_500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocStatus {
+    Draft,
+    Stable,
+    Deprecated,
+}
+
+impl DocStatus {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "draft" => Some(DocStatus::Draft),
+            "stable" => Some(DocStatus::Stable),
+            "deprecated" => Some(DocStatus::Deprecated),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DocStatus::Draft => "draft",
+            DocStatus::Stable => "stable",
+            DocStatus::Deprecated => "deprecated",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Frontmatter {
+    pub okf_version: Option<String>,
+    pub title: Option<String>,
+    pub doc_type: Option<String>,
+    pub status: Option<DocStatus>,
+    pub status_raw: Option<String>,
+    pub description: Option<String>,
+    pub aliases: Vec<String>,
+    pub sources: Vec<String>,
+    pub generated_by: Option<String>,
+    pub generated_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub verified_at: Option<String>,
+    pub verified_by: Option<String>,
+    pub trust: Option<String>,
+    pub stale_after: Option<String>,
+    pub superseded_by: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ParsedDoc<'a> {
+    pub frontmatter: Option<Frontmatter>,
+    pub body: &'a str,
+    pub body_start_line: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Issue {
+    pub path: String,
+    pub line: usize,
+    pub severity: Severity,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CheckReport {
+    pub pages_checked: usize,
+    pub draft_pages: usize,
+    pub stable_pages: usize,
+    pub stale_pages: usize,
+    pub changed_since_verified: usize,
+    pub issues: Vec<Issue>,
+}
+
+impl CheckReport {
+    pub fn error_count(&self) -> usize {
+        self.issues
+            .iter()
+            .filter(|i| i.severity == Severity::Error)
+            .count()
+    }
+
+    pub fn warning_count(&self) -> usize {
+        self.issues
+            .iter()
+            .filter(|i| i.severity == Severity::Warning)
+            .count()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RenderReport {
+    pub written: Vec<PathBuf>,
+    pub unchanged: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeMode {
+    Auto,
+    Thin,
+    Rich,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FoundLink {
+    Wikilink { line: usize, raw: String },
+    Markdown { line: usize, target: String },
+}
+
+fn unquote_yaml(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return out;
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        return trimmed[1..trimmed.len() - 1].replace("''", "'");
+    }
+    // Strip unquoted inline comment (` # ...`).
+    if let Some(pos) = trimmed.find(" #") {
+        return trimmed[..pos].trim_end().to_string();
+    }
+    trimmed.to_string()
+}
+
+fn parse_flow_list(raw: &str) -> Option<Vec<String>> {
+    let trimmed = raw.trim();
+    let inner = trimmed.strip_prefix('[')?.strip_suffix(']')?.trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    for ch in inner.chars() {
+        if escape {
+            current.push(ch);
+            escape = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            current.push(ch);
+            if ch == '\\' && q == '"' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            ',' => {
+                let val = unquote_yaml(&current);
+                if !val.is_empty() {
+                    items.push(val);
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    let val = unquote_yaml(&current);
+    if !val.is_empty() {
+        items.push(val);
+    }
+    Some(items)
+}
+
+/// Parses optional YAML 1.2 frontmatter (`--- ... ---`) at the top of a Markdown file.
+pub fn parse_markdown(text: &str) -> Result<ParsedDoc<'_>> {
+    let rest = if let Some(after) = text.strip_prefix("---\n") {
+        after
+    } else if let Some(after) = text.strip_prefix("---\r\n") {
+        after
+    } else {
+        return Ok(ParsedDoc {
+            frontmatter: None,
+            body: text,
+            body_start_line: 1,
+        });
+    };
+
+    let mut fm_end_offset = None;
+    let mut body_offset = None;
+    let mut line_no = 2usize;
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\r', '\n']);
+        if bare == "---" {
+            fm_end_offset = Some(offset);
+            body_offset = Some(offset + line.len());
+            break;
+        }
+        offset += line.len();
+        line_no += 1;
+    }
+    // Handle closing `---` at EOF without trailing newline.
+    if fm_end_offset.is_none() && rest[offset..].trim_end_matches(['\r', '\n']) == "---" {
+        fm_end_offset = Some(offset);
+        body_offset = Some(rest.len());
+    }
+
+    let (Some(fm_end), Some(body_start)) = (fm_end_offset, body_offset) else {
+        bail!("unterminated YAML frontmatter (missing closing `---`)");
+    };
+
+    let yaml = &rest[..fm_end];
+    let fm = parse_frontmatter_yaml(yaml)?;
+    Ok(ParsedDoc {
+        frontmatter: Some(fm),
+        body: &rest[body_start..],
+        body_start_line: line_no + 1,
+    })
+}
+
+fn parse_frontmatter_yaml(yaml: &str) -> Result<Frontmatter> {
+    let mut fm = Frontmatter::default();
+    let mut current_section: Option<String> = None;
+
+    for (idx, raw_line) in yaml.lines().enumerate() {
+        let line_num = idx + 2;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
+        if raw_line.starts_with('\t') {
+            bail!("frontmatter line {line_num}: tabs are not allowed for YAML indentation");
+        }
+
+        if indent == 0 {
+            let Some((key, value)) = trimmed.split_once(':') else {
+                bail!("frontmatter line {line_num}: expected `key: value`");
+            };
+            let key = key.trim();
+            let val = value.trim();
+            current_section = None;
+
+            if val.is_empty() {
+                current_section = Some(key.to_string());
+                continue;
+            }
+            let scalar = unquote_yaml(val);
+            match key {
+                "okf_version" => fm.okf_version = Some(scalar),
+                "title" => fm.title = Some(scalar),
+                "type" => fm.doc_type = Some(scalar),
+                "status" => {
+                    fm.status = DocStatus::parse(&scalar);
+                    fm.status_raw = Some(scalar);
+                }
+                "description" => fm.description = Some(scalar),
+                "aliases" => {
+                    if let Some(items) = parse_flow_list(val) {
+                        fm.aliases.extend(items);
+                    } else if !scalar.is_empty() {
+                        fm.aliases.push(scalar);
+                    }
+                }
+                "sources" => {
+                    if let Some(items) = parse_flow_list(val) {
+                        fm.sources.extend(items);
+                    } else if !scalar.is_empty() {
+                        fm.sources.push(scalar);
+                    }
+                }
+                "generated_at" => fm.generated_at = Some(scalar),
+                "updated_at" => fm.updated_at = Some(scalar),
+                "verified_at" => fm.verified_at = Some(scalar),
+                "verified_by" => fm.verified_by = Some(scalar),
+                "trust" => fm.trust = Some(scalar),
+                "stale_after" => fm.stale_after = Some(scalar),
+                "superseded_by" => fm.superseded_by = Some(scalar),
+                _ => {}
+            }
+        } else {
+            let Some(section) = current_section.as_deref() else {
+                continue;
+            };
+            if let Some(item) = trimmed.strip_prefix("- ") {
+                let item = item.trim();
+                let value = if let Some((_, v)) = item.split_once(':') {
+                    unquote_yaml(v)
+                } else {
+                    unquote_yaml(item)
+                };
+                match section {
+                    "aliases" if !value.is_empty() => fm.aliases.push(value),
+                    "sources" if !value.is_empty() => fm.sources.push(value),
+                    _ => {}
+                }
+            } else if let Some((subkey, subval)) = trimmed.split_once(':') {
+                let subkey = subkey.trim();
+                let scalar = unquote_yaml(subval);
+                if section == "generated" {
+                    match subkey {
+                        "by" => fm.generated_by = Some(scalar),
+                        "at" => fm.generated_at = Some(scalar),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(fm)
+}
+
+fn parse_timestamp_or_date(raw: &str) -> Option<(Timestamp, Date)> {
+    if let Ok(ts) = raw.parse::<Timestamp>() {
+        let date = ts.to_zoned_datetime(TimeZone::system()).date();
+        return Some((ts, date));
+    }
+    if let Ok(date) = raw.parse::<Date>() {
+        let ts = format!("{date}T00:00:00Z").parse::<Timestamp>().ok()?;
+        return Some((ts, date));
+    }
+    None
+}
+
+fn extract_links(body: &str, start_line: usize) -> Vec<FoundLink> {
+    let mut links = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+
+    for (idx, line) in body.lines().enumerate() {
+        let line_no = start_line + idx;
+        let trimmed = line.trim_start();
+        if let Some((fch, flen)) = fence {
+            let run = trimmed.chars().take_while(|&c| c == fch).count();
+            if run >= flen && trimmed[run..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(first) = trimmed.chars().next()
+            && (first == '`' || first == '~')
+        {
+            let run = trimmed.chars().take_while(|&c| c == first).count();
+            if run >= 3 {
+                fence = Some((first, run));
+                continue;
+            }
+        }
+
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            // Skip inline code spans (`...`, ``...``, etc.).
+            if bytes[i] == b'`' {
+                let tick_start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                let tick_len = i - tick_start;
+                let mut found_close = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'`' {
+                        let close_start = i;
+                        while i < bytes.len() && bytes[i] == b'`' {
+                            i += 1;
+                        }
+                        if i - close_start == tick_len {
+                            found_close = true;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !found_close {
+                    break;
+                }
+                continue;
+            }
+
+            // Detect forbidden [[wikilinks]].
+            if bytes[i] == b'['
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b'['
+                && let Some(end_rel) = line[i + 2..].find("]]")
+            {
+                let raw = line[i..i + 2 + end_rel + 2].to_string();
+                links.push(FoundLink::Wikilink { line: line_no, raw });
+                i += 2 + end_rel + 2;
+                continue;
+            }
+
+            // Detect standard Markdown links `[text](target)`.
+            if bytes[i] == b'['
+                && let Some(close_bracket_rel) = find_closing_bracket(line, i + 1)
+            {
+                let close_bracket = i + 1 + close_bracket_rel;
+                if close_bracket + 1 < bytes.len()
+                    && bytes[close_bracket + 1] == b'('
+                    && let Some(close_paren_rel) = find_closing_paren(line, close_bracket + 2)
+                {
+                    let target = line[close_bracket + 2..close_bracket + 2 + close_paren_rel]
+                        .trim()
+                        .to_string();
+                    if !target.is_empty() {
+                        links.push(FoundLink::Markdown {
+                            line: line_no,
+                            target,
+                        });
+                    }
+                    i = close_bracket + 2 + close_paren_rel + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    links
+}
+
+fn find_closing_bracket(line: &str, start: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut depth = 1usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i - start);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn find_closing_paren(line: &str, start: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut depth = 1usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i - start);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn clean_link_target(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let path_part = if let Some(inner) = trimmed.strip_prefix('<') {
+        inner.split_once('>').map(|(p, _)| p).unwrap_or(inner)
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    };
+    if path_part.is_empty()
+        || path_part.starts_with('#')
+        || path_part.starts_with("http://")
+        || path_part.starts_with("https://")
+        || path_part.starts_with("mailto:")
+        || path_part.starts_with("file://")
+        || path_part.starts_with("data:")
+    {
+        return None;
+    }
+    let without_anchor = path_part.split('#').next().unwrap_or("");
+    (!without_anchor.is_empty()).then_some(without_anchor)
+}
+
+fn normalize_relative(base: &Path, target: &str) -> Option<PathBuf> {
+    let joined = base.join(target);
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(part) => out.push(part),
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+pub fn collect_markdown_files(vault: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, is_root: bool, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if name.starts_with('.') {
+                continue;
+            }
+            if is_root && matches!(name.as_ref(), "data" | "vocabulary" | "spool") {
+                continue;
+            }
+            if path.is_dir() {
+                walk(&path, false, out);
+            } else if path.extension().is_some_and(|ext| ext == "md") {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if vault.exists() {
+        walk(vault, true, &mut out);
+    }
+    out.sort_unstable();
+    out
+}
+
+fn is_reserved_path(rel: &Path) -> bool {
+    let file_name = rel.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    file_name == "index.md" || rel == Path::new("log.md")
+}
+
+fn is_daily_path(rel: &Path) -> bool {
+    rel.starts_with("daily") && rel != Path::new("daily/index.md")
+}
+
+/// Validates OKF v0.3 frontmatter, strict relative links (forbidding `[[wikilinks]]`),
+/// broken internal links, trust expiry (`verified_at`), and `stale_after`.
+pub fn check_vault(vault: &Path, today: Date) -> Result<CheckReport> {
+    let mut report = CheckReport::default();
+    let files = collect_markdown_files(vault);
+
+    for path in files {
+        let rel = path.strip_prefix(vault).unwrap_or(&path);
+        let rel_str = rel.display().to_string();
+        let text =
+            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        report.pages_checked += 1;
+
+        let parsed = match parse_markdown(&text) {
+            Ok(doc) => doc,
+            Err(err) => {
+                report.issues.push(Issue {
+                    path: rel_str,
+                    line: 1,
+                    severity: Severity::Error,
+                    message: err.to_string(),
+                });
+                continue;
+            }
+        };
+
+        let reserved = is_reserved_path(rel);
+        let daily = is_daily_path(rel);
+        let parent_rel = rel.parent().unwrap_or(Path::new(""));
+
+        if reserved {
+            if let Some(fm) = &parsed.frontmatter
+                && fm.doc_type.as_deref().is_some_and(|t| !t.is_empty())
+            {
+                report.issues.push(Issue {
+                    path: rel_str.clone(),
+                    line: 1,
+                    severity: Severity::Error,
+                    message: "reserved index.md / log.md must not declare `type:` frontmatter"
+                        .into(),
+                });
+            }
+            if rel == Path::new("index.md") {
+                let has_okf = parsed
+                    .frontmatter
+                    .as_ref()
+                    .and_then(|fm| fm.okf_version.as_deref())
+                    .is_some_and(|v| v == "0.3");
+                if !has_okf {
+                    report.issues.push(Issue {
+                        path: rel_str.clone(),
+                        line: 1,
+                        severity: Severity::Error,
+                        message: "root index.md must declare `okf_version: \"0.3\"`".into(),
+                    });
+                }
+            }
+        } else {
+            let Some(fm) = &parsed.frontmatter else {
+                report.issues.push(Issue {
+                    path: rel_str.clone(),
+                    line: 1,
+                    severity: Severity::Error,
+                    message: "missing YAML frontmatter with required `type:` field".into(),
+                });
+                check_links_in_body(
+                    vault,
+                    parent_rel,
+                    &rel_str,
+                    parsed.body,
+                    parsed.body_start_line,
+                    &mut report,
+                );
+                continue;
+            };
+
+            if fm.doc_type.as_deref().is_none_or(|t| t.trim().is_empty()) {
+                report.issues.push(Issue {
+                    path: rel_str.clone(),
+                    line: 1,
+                    severity: Severity::Error,
+                    message: "missing required non-empty `type:` field in frontmatter".into(),
+                });
+            }
+
+            if let Some(raw_status) = &fm.status_raw
+                && fm.status.is_none()
+            {
+                report.issues.push(Issue {
+                    path: rel_str.clone(),
+                    line: 1,
+                    severity: Severity::Error,
+                    message: format!(
+                        "invalid `status: {raw_status}` (expected draft, stable, or deprecated)"
+                    ),
+                });
+            }
+
+            if !daily {
+                match fm.status {
+                    Some(DocStatus::Draft) => report.draft_pages += 1,
+                    Some(DocStatus::Stable) => report.stable_pages += 1,
+                    _ => {}
+                }
+            }
+
+            let parsed_gen = validate_date_field(
+                &rel_str,
+                "generated.at",
+                fm.generated_at.as_deref(),
+                &mut report,
+            );
+            let parsed_upd = validate_date_field(
+                &rel_str,
+                "updated_at",
+                fm.updated_at.as_deref(),
+                &mut report,
+            );
+            let parsed_ver = validate_date_field(
+                &rel_str,
+                "verified_at",
+                fm.verified_at.as_deref(),
+                &mut report,
+            );
+            let parsed_stale = validate_date_field(
+                &rel_str,
+                "stale_after",
+                fm.stale_after.as_deref(),
+                &mut report,
+            );
+
+            // OKF v0.3 trust expiry: edits recorded after `verified_at` invalidate verification.
+            if let Some((ver_ts, _)) = parsed_ver {
+                let latest_mod = match (parsed_upd, parsed_gen) {
+                    (Some((u, _)), Some((g, _))) => Some(u.max(g)),
+                    (Some((u, _)), None) => Some(u),
+                    (None, Some((g, _))) => Some(g),
+                    (None, None) => None,
+                };
+                if latest_mod.is_some_and(|m| m > ver_ts) {
+                    report.changed_since_verified += 1;
+                    report.issues.push(Issue {
+                        path: rel_str.clone(),
+                        line: 1,
+                        severity: Severity::Warning,
+                        message: "changed since verified (`updated_at` / `generated.at` is newer than `verified_at`)".into(),
+                    });
+                }
+            }
+
+            if let Some((_, stale_date)) = parsed_stale
+                && stale_date < today
+            {
+                report.stale_pages += 1;
+                report.issues.push(Issue {
+                    path: rel_str.clone(),
+                    line: 1,
+                    severity: Severity::Warning,
+                    message: format!("stale since {stale_date}"),
+                });
+            }
+
+            if fm.status == Some(DocStatus::Deprecated) {
+                match fm.superseded_by.as_deref() {
+                    None | Some("") => {
+                        report.issues.push(Issue {
+                            path: rel_str.clone(),
+                            line: 1,
+                            severity: Severity::Warning,
+                            message: "deprecated page has no `superseded_by:` link".into(),
+                        });
+                    }
+                    Some(target) => {
+                        if target.starts_with('/') {
+                            report.issues.push(Issue {
+                                path: rel_str.clone(),
+                                line: 1,
+                                severity: Severity::Error,
+                                message: format!(
+                                    "`superseded_by` must be a relative path, got `{target}`"
+                                ),
+                            });
+                        } else if normalize_relative(parent_rel, target)
+                            .is_none_or(|resolved| !vault.join(resolved).exists())
+                        {
+                            report.issues.push(Issue {
+                                path: rel_str.clone(),
+                                line: 1,
+                                severity: Severity::Error,
+                                message: format!(
+                                    "`superseded_by` points to missing file `{target}`"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        check_links_in_body(
+            vault,
+            parent_rel,
+            &rel_str,
+            parsed.body,
+            parsed.body_start_line,
+            &mut report,
+        );
+    }
+
+    Ok(report)
+}
+
+fn validate_date_field(
+    path: &str,
+    field: &str,
+    value: Option<&str>,
+    report: &mut CheckReport,
+) -> Option<(Timestamp, Date)> {
+    let raw = value?;
+    if raw.is_empty() {
+        return None;
+    }
+    match parse_timestamp_or_date(raw) {
+        Some(parsed) => Some(parsed),
+        None => {
+            report.issues.push(Issue {
+                path: path.to_string(),
+                line: 1,
+                severity: Severity::Error,
+                message: format!(
+                    "invalid `{field}` timestamp `{raw}` (expected RFC 3339 or YYYY-MM-DD)"
+                ),
+            });
+            None
+        }
+    }
+}
+
+fn check_links_in_body(
+    vault: &Path,
+    parent_rel: &Path,
+    rel_str: &str,
+    body: &str,
+    body_start_line: usize,
+    report: &mut CheckReport,
+) {
+    for found in extract_links(body, body_start_line) {
+        match found {
+            FoundLink::Wikilink { line, raw } => {
+                report.issues.push(Issue {
+                    path: rel_str.to_string(),
+                    line,
+                    severity: Severity::Error,
+                    message: format!(
+                        "forbidden wikilink `{raw}`; use a standard relative Markdown link"
+                    ),
+                });
+            }
+            FoundLink::Markdown { line, target } => {
+                let Some(path_part) = clean_link_target(&target) else {
+                    continue;
+                };
+                if path_part.starts_with('/') {
+                    report.issues.push(Issue {
+                        path: rel_str.to_string(),
+                        line,
+                        severity: Severity::Error,
+                        message: format!(
+                            "absolute internal link `{path_part}`; use a relative Markdown link"
+                        ),
+                    });
+                    continue;
+                }
+                match normalize_relative(parent_rel, path_part) {
+                    None => {
+                        report.issues.push(Issue {
+                            path: rel_str.to_string(),
+                            line,
+                            severity: Severity::Error,
+                            message: format!("link `{path_part}` escapes vault root"),
+                        });
+                    }
+                    Some(resolved) => {
+                        if !vault.join(&resolved).exists() {
+                            report.issues.push(Issue {
+                                path: rel_str.to_string(),
+                                line,
+                                severity: Severity::Error,
+                                message: format!("broken relative link `{path_part}`"),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Writes `content` to `path` only when bytes actually changed, avoiding spurious
+/// Obsidian Sync updates.
+fn write_if_changed(path: &Path, content: &str, report: &mut RenderReport) -> Result<()> {
+    if let Ok(existing) = fs::read_to_string(path)
+        && existing == content
+    {
+        report.unchanged += 1;
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    fs::write(path, content).with_context(|| format!("writing {}", path.display()))?;
+    report.written.push(path.to_path_buf());
+    Ok(())
+}
+
+/// Replaces content strictly between `<!-- nota:begin <name> -->` and
+/// `<!-- nota:end <name> -->` while preserving manual text outside the markers.
+fn splice_marked(existing: Option<&str>, marker: &str, inner: &str, default_doc: &str) -> String {
+    let begin = format!("<!-- nota:begin {marker} -->");
+    let end = format!("<!-- nota:end {marker} -->");
+    let block = format!("{begin}\n{}\n{end}", inner.trim_end());
+
+    if let Some(doc) = existing
+        && let Some(start_idx) = doc.find(&begin)
+        && let Some(rel_end) = doc[start_idx..].find(&end)
+    {
+        let end_idx = start_idx + rel_end + end.len();
+        return format!("{}{block}{}", &doc[..start_idx], &doc[end_idx..]);
+    }
+    default_doc.replace(&format!("{begin}\n{end}"), &block)
+}
+
+fn format_see(vault: &Path, from_dir: &Path, see: &str) -> String {
+    if see.starts_with("http://") || see.starts_with("https://") {
+        return format!("[source]({see})");
+    }
+    if !see.starts_with('/') && !see.starts_with('~') {
+        let candidate = vault.join(see);
+        if candidate.exists() {
+            let rel = relative_path(from_dir, Path::new(see));
+            return format!("[{see}]({rel})");
+        }
+    }
+    format!("`{see}`")
+}
+
+fn relative_path(from_dir: &Path, to_rel: &Path) -> String {
+    let from_parts: Vec<_> = from_dir.components().collect();
+    let to_parts: Vec<_> = to_rel.components().collect();
+    let common = from_parts
+        .iter()
+        .zip(&to_parts)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut out = Vec::new();
+    for _ in common..from_parts.len() {
+        out.push("..".to_string());
+    }
+    for part in &to_parts[common..] {
+        out.push(part.as_os_str().to_string_lossy().into_owned());
+    }
+    out.join("/")
+}
+
+fn page_title(rel: &Path, fm: Option<&Frontmatter>, body: &str) -> String {
+    if let Some(title) = fm.and_then(|f| f.title.as_deref())
+        && !title.is_empty()
+    {
+        return title.to_string();
+    }
+    for line in body.lines() {
+        if let Some(h1) = line.strip_prefix("# ") {
+            let t = h1.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    rel.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+struct PageMeta {
+    rel: PathBuf,
+    title: String,
+    status: Option<DocStatus>,
+    description: Option<String>,
+    activity_day: Option<Date>,
+}
+
+fn scan_concept_pages(vault: &Path) -> Result<Vec<PageMeta>> {
+    let mut pages = Vec::new();
+    for path in collect_markdown_files(vault) {
+        let rel = path.strip_prefix(vault).unwrap_or(&path).to_path_buf();
+        if is_reserved_path(&rel) || is_daily_path(&rel) {
+            continue;
+        }
+        let text =
+            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        let Ok(parsed) = parse_markdown(&text) else {
+            continue;
+        };
+        let fm = parsed.frontmatter.as_ref();
+        let activity_day = fm
+            .and_then(|f| f.updated_at.as_deref().or(f.generated_at.as_deref()))
+            .and_then(parse_timestamp_or_date)
+            .map(|(_, d)| d);
+        pages.push(PageMeta {
+            title: page_title(&rel, fm, parsed.body),
+            status: fm.and_then(|f| f.status),
+            description: fm.and_then(|f| f.description.clone()),
+            activity_day,
+            rel,
+        });
+    }
+    Ok(pages)
+}
+
+/// Deterministically renders `entities/glossary.md`, `daily/YYYY-MM-DD.md`,
+/// subdirectory `index.md` files, and root `index.md`.
+pub fn render_vault(vault: &Path, entries: &Entries) -> Result<RenderReport> {
+    let mut report = RenderReport::default();
+    let tz = TimeZone::system();
+
+    // 1. Render `entities/glossary.md` from active `nota name` entries.
+    let mut names: Vec<(&Entry, &Name)> = entries.names().collect();
+    names.sort_by_key(|(entry, _)| entry.id.to_lowercase());
+    let glossary_path = vault.join("entities/glossary.md");
+    if !names.is_empty() || glossary_path.exists() {
+        let mut inner = String::new();
+        if names.is_empty() {
+            inner.push_str("_No local names defined yet._\n");
+        } else {
+            for (entry, name) in &names {
+                let also = if name.also.is_empty() {
+                    String::new()
+                } else {
+                    format!(" _(also: {})_", name.also.join(", "))
+                };
+                let see = name
+                    .see
+                    .as_deref()
+                    .map(|s| format!(" ({})", format_see(vault, Path::new("entities"), s)))
+                    .unwrap_or_default();
+                let _ = writeln!(inner, "- **{}**{also} — {}{see}", entry.id, name.is);
+            }
+        }
+        let existing = fs::read_to_string(&glossary_path).ok();
+        let default_doc = "\
+---
+type: entity
+status: stable
+description: Canonical local names, hosts, repositories, and cross-project terms.
+generated:
+  by: nota/render
+---
+
+# Glossary
+
+<!-- nota:begin glossary -->
+<!-- nota:end glossary -->
+";
+        let rendered = splice_marked(existing.as_deref(), "glossary", &inner, default_doc);
+        write_if_changed(&glossary_path, &rendered, &mut report)?;
+    }
+
+    // 2. Render `daily/YYYY-MM-DD.md` from `nota log` + OKF concept page updates.
+    let concept_pages = scan_concept_pages(vault)?;
+    let mut logs_by_day: BTreeMap<Date, Vec<(&Entry, &Log)>> = BTreeMap::new();
+    for (entry, log) in entries.logs() {
+        let d = log
+            .day
+            .unwrap_or_else(|| entry.ts.to_zoned_datetime(tz.clone()).date());
+        logs_by_day.entry(d).or_default().push((entry, log));
+    }
+
+    let mut updates_by_day: BTreeMap<Date, Vec<&PageMeta>> = BTreeMap::new();
+    for page in &concept_pages {
+        if page.rel == Path::new("entities/glossary.md")
+            || page.rel == Path::new("user.md")
+            || page.rel == Path::new("now.md")
+        {
+            continue;
+        }
+        if let Some(d) = page.activity_day {
+            updates_by_day.entry(d).or_default().push(page);
+        }
+    }
+
+    let mut all_days: BTreeSet<Date> = BTreeSet::new();
+    all_days.extend(logs_by_day.keys().copied());
+    all_days.extend(updates_by_day.keys().copied());
+
+    for d in all_days {
+        let daily_path = vault.join(format!("daily/{d}.md"));
+        let mut inner = String::new();
+        if let Some(day_logs) = logs_by_day.get(&d) {
+            inner.push_str("## Log\n\n");
+            for (entry, log) in day_logs {
+                let hm = entry.ts.to_zoned_datetime(tz.clone()).strftime("%H:%M");
+                let tags = if log.tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", log.tags.join(", "))
+                };
+                let see = log
+                    .see
+                    .as_deref()
+                    .map(|s| format!(" — {}", format_see(vault, Path::new("daily"), s)))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    inner,
+                    "- `{hm}` ({}, `{}`) {}{tags}{see}",
+                    entry.host, entry.id, log.what
+                );
+            }
+            inner.push('\n');
+        }
+        if let Some(day_pages) = updates_by_day.get(&d) {
+            inner.push_str("## Wiki updates\n\n");
+            let mut sorted = day_pages.to_vec();
+            sorted.sort_by(|a, b| a.rel.cmp(&b.rel));
+            for page in sorted {
+                let link = relative_path(Path::new("daily"), &page.rel);
+                let status = page
+                    .status
+                    .map(|s| format!(" (`{}`)", s.label()))
+                    .unwrap_or_default();
+                let desc = page
+                    .description
+                    .as_deref()
+                    .map(|s| format!(" — {s}"))
+                    .unwrap_or_default();
+                let _ = writeln!(inner, "- [{}]({link}){status}{desc}", page.title);
+            }
+        }
+        let existing = fs::read_to_string(&daily_path).ok();
+        let default_doc = format!(
+            "\
+---
+type: daily
+status: draft
+description: Activity log and wiki updates for {d}.
+generated:
+  by: nota/render
+---
+
+# {d}
+
+<!-- nota:begin daily -->
+<!-- nota:end daily -->
+"
+        );
+        let rendered = splice_marked(existing.as_deref(), "daily", &inner, &default_doc);
+        write_if_changed(&daily_path, &rendered, &mut report)?;
+    }
+
+    // 3. Render subdirectory `index.md` files for populated OKF concept dirs and `daily/`.
+    let mut category_summaries: Vec<(&str, &str, Vec<&PageMeta>)> = Vec::new();
+    for &(dir, heading) in CONCEPT_DIRS {
+        let mut active: Vec<&PageMeta> = concept_pages
+            .iter()
+            .filter(|p| p.rel.starts_with(dir) && p.status != Some(DocStatus::Deprecated))
+            .collect();
+        let mut deprecated: Vec<&PageMeta> = concept_pages
+            .iter()
+            .filter(|p| p.rel.starts_with(dir) && p.status == Some(DocStatus::Deprecated))
+            .collect();
+        active.sort_by_key(|a| a.title.to_lowercase());
+        deprecated.sort_by_key(|a| a.title.to_lowercase());
+
+        if !active.is_empty() || !deprecated.is_empty() {
+            let mut inner = String::new();
+            for page in &active {
+                let link = relative_path(Path::new(dir), &page.rel);
+                let draft = if page.status == Some(DocStatus::Draft) {
+                    " (`draft`)"
+                } else {
+                    ""
+                };
+                let desc = page
+                    .description
+                    .as_deref()
+                    .map(|s| format!(" — {s}"))
+                    .unwrap_or_default();
+                let _ = writeln!(inner, "- [{}]({link}){draft}{desc}", page.title);
+            }
+            if !deprecated.is_empty() {
+                inner.push_str("\n## Deprecated\n\n");
+                for page in &deprecated {
+                    let link = relative_path(Path::new(dir), &page.rel);
+                    let _ = writeln!(inner, "- [{}]({link})", page.title);
+                }
+            }
+            let sub_index = vault.join(dir).join("index.md");
+            let existing = fs::read_to_string(&sub_index).ok();
+            let default_doc = format!(
+                "\
+---
+title: {heading}
+---
+
+# {heading}
+
+<!-- nota:begin index -->
+<!-- nota:end index -->
+"
+            );
+            let rendered = splice_marked(existing.as_deref(), "index", &inner, &default_doc);
+            write_if_changed(&sub_index, &rendered, &mut report)?;
+        }
+        category_summaries.push((dir, heading, active));
+    }
+
+    let mut daily_files: Vec<PathBuf> = collect_markdown_files(vault)
+        .into_iter()
+        .filter_map(|p| {
+            let rel = p.strip_prefix(vault).ok()?.to_path_buf();
+            is_daily_path(&rel).then_some(rel)
+        })
+        .collect();
+    daily_files.sort_unstable();
+    daily_files.reverse();
+
+    if !daily_files.is_empty() {
+        let mut inner = String::new();
+        for rel in &daily_files {
+            let stem = rel
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let link = relative_path(Path::new("daily"), rel);
+            let _ = writeln!(inner, "- [{stem}]({link})");
+        }
+        let daily_index = vault.join("daily/index.md");
+        let existing = fs::read_to_string(&daily_index).ok();
+        let default_doc = "\
+---
+title: Daily logs
+---
+
+# Daily logs
+
+<!-- nota:begin index -->
+<!-- nota:end index -->
+";
+        let rendered = splice_marked(existing.as_deref(), "index", &inner, default_doc);
+        write_if_changed(&daily_index, &rendered, &mut report)?;
+    }
+
+    // 4. Render root `index.md` (`okf_version: "0.3"`, no `type:`).
+    let mut root_inner = String::new();
+    let mut orientation_links = Vec::new();
+    for (file, label) in [
+        ("user.md", "User profile"),
+        ("now.md", "Current focus"),
+        ("log.md", "Wiki changelog"),
+    ] {
+        if vault.join(file).exists() {
+            orientation_links.push(format!("- [{label}]({file})"));
+        }
+    }
+    if !orientation_links.is_empty() {
+        root_inner.push_str("## Orientation\n\n");
+        for line in orientation_links {
+            root_inner.push_str(&line);
+            root_inner.push('\n');
+        }
+        root_inner.push('\n');
+    }
+
+    for (dir, heading, pages) in &category_summaries {
+        if pages.is_empty() {
+            continue;
+        }
+        let _ = writeln!(
+            root_inner,
+            "## [{heading}]({dir}/index.md) ({})\n",
+            pages.len()
+        );
+        for page in pages {
+            let link = page.rel.display();
+            let draft = if page.status == Some(DocStatus::Draft) {
+                " (`draft`)"
+            } else {
+                ""
+            };
+            let desc = page
+                .description
+                .as_deref()
+                .map(|s| format!(" — {s}"))
+                .unwrap_or_default();
+            let _ = writeln!(root_inner, "- [{}]({link}){draft}{desc}", page.title);
+        }
+        root_inner.push('\n');
+    }
+
+    if !daily_files.is_empty() {
+        let _ = writeln!(
+            root_inner,
+            "## [Daily logs](daily/index.md) ({})\n",
+            daily_files.len()
+        );
+        for rel in daily_files.iter().take(5) {
+            let stem = rel
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let _ = writeln!(root_inner, "- [{stem}]({})", rel.display());
+        }
+    }
+
+    if root_inner.trim().is_empty() {
+        root_inner.push_str("_No wiki pages rendered yet._\n");
+    }
+
+    let root_index = vault.join("index.md");
+    let existing_root = fs::read_to_string(&root_index).ok();
+    let default_root = "\
+---
+okf_version: \"0.3\"
+title: Personal wiki
+---
+
+# Personal wiki
+
+<!-- nota:begin index -->
+<!-- nota:end index -->
+";
+    let rendered_root = splice_marked(existing_root.as_deref(), "index", &root_inner, default_root);
+    write_if_changed(&root_index, &rendered_root, &mut report)?;
+
+    Ok(report)
+}
+
+fn is_in_git_repo(cwd: &Path) -> bool {
+    let mut dir = Some(cwd);
+    while let Some(current) = dir {
+        if current.join(".git").exists() {
+            return true;
+        }
+        dir = current.parent();
+    }
+    false
+}
+
+fn is_inside_vault(cwd: &Path, vault: &Path) -> bool {
+    match (fs::canonicalize(cwd), fs::canonicalize(vault)) {
+        (Ok(c), Ok(v)) => c.starts_with(v),
+        _ => cwd.starts_with(vault),
+    }
+}
+
+pub fn resolve_wake_mode(mode: WakeMode, cwd: &Path, vault: &Path) -> WakeMode {
+    match mode {
+        WakeMode::Thin => WakeMode::Thin,
+        WakeMode::Rich => WakeMode::Rich,
+        WakeMode::Auto => {
+            if is_inside_vault(cwd, vault) || !is_in_git_repo(cwd) {
+                WakeMode::Rich
+            } else {
+                WakeMode::Thin
+            }
+        }
+    }
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let cut = trimmed.floor_char_boundary(max_bytes.saturating_sub(4));
+    format!("{}\n…", trimmed[..cut].trim_end())
+}
+
+fn read_body_stripped(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let body = match parse_markdown(&text) {
+        Ok(doc) => doc.body,
+        Err(_) => text.as_str(),
+    };
+    let cleaned = body.trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_string())
+}
+
+fn extract_snapshot_section(body: &str) -> &str {
+    let mut start_offset = None;
+    let mut end_offset = body.len();
+    let mut offset = 0usize;
+
+    for line in body.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if start_offset.is_none() {
+            if trimmed.eq_ignore_ascii_case("## Snapshot") {
+                start_offset = Some(offset + line.len());
+            }
+        } else if trimmed.starts_with("## ") {
+            end_offset = offset;
+            break;
+        }
+        offset += line.len();
+    }
+
+    match start_offset {
+        Some(start) if start <= end_offset => body[start..end_offset].trim(),
+        _ => body.trim(),
+    }
+}
+
+/// Builds bounded, prompt-cache-stable wiki orientation for `nota rules`.
+pub fn wake_context(vault: &Path, mode: WakeMode, cwd: &Path) -> String {
+    let effective = resolve_wake_mode(mode, cwd, vault);
+    let mut out = String::new();
+
+    if let Some(user_body) = read_body_stripped(&vault.join("user.md")) {
+        let snapshot = truncate_utf8(extract_snapshot_section(&user_body), USER_SNAPSHOT_MAX);
+        if !snapshot.is_empty() {
+            let _ = write!(out, "\n## User snapshot\n\n{snapshot}\n");
+        }
+    }
+
+    if let Some(now_body) = read_body_stripped(&vault.join("now.md")) {
+        let snippet = truncate_utf8(&now_body, NOW_MAX);
+        if !snippet.is_empty() {
+            let _ = write!(out, "\n## Current focus (`now.md`)\n\n{snippet}\n");
+        }
+    }
+
+    if let Some(index_body) = read_body_stripped(&vault.join("index.md")) {
+        let stripped = strip_html_comments(&index_body);
+        let snippet = truncate_utf8(&stripped, INDEX_MAX);
+        if !snippet.is_empty() {
+            let _ = write!(out, "\n## Wiki map (`index.md`)\n\n{snippet}\n");
+        }
+    }
+
+    if effective == WakeMode::Rich {
+        let mut dailies: Vec<PathBuf> = collect_markdown_files(vault)
+            .into_iter()
+            .filter(|p| p.strip_prefix(vault).ok().is_some_and(is_daily_path))
+            .collect();
+        dailies.sort_unstable();
+        dailies.reverse();
+
+        let mut daily_buf = String::new();
+        for path in dailies.into_iter().take(2) {
+            if let Some(body) = read_body_stripped(&path) {
+                let stripped = strip_html_comments(&body);
+                if stripped.is_empty() {
+                    continue;
+                }
+                if !daily_buf.is_empty() {
+                    daily_buf.push('\n');
+                }
+                daily_buf.push_str(&stripped);
+                daily_buf.push('\n');
+            }
+        }
+        let snippet = truncate_utf8(&daily_buf, DAILY_RICH_MAX);
+        if !snippet.is_empty() {
+            let _ = write!(out, "\n## Recent daily logs\n\n{snippet}\n");
+        }
+    }
+
+    out
+}
+
+fn strip_html_comments(text: &str) -> String {
+    text.lines()
+        .filter(|line| {
+            let t = line.trim();
+            !(t.starts_with("<!--") && t.ends_with("-->"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Body, By, Store};
+
+    fn temp_vault(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nota-wiki-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn parses_okf_frontmatter_and_rejects_wikilinks_and_broken_links() {
+        let vault = temp_vault("check");
+        fs::write(
+            vault.join("index.md"),
+            "---\nokf_version: \"0.3\"\ntitle: Wiki\n---\n\n# Wiki\n",
+        )
+        .unwrap();
+        fs::create_dir_all(vault.join("projects")).unwrap();
+        fs::write(
+            vault.join("projects/nota.md"),
+            "---\ntype: project\nstatus: stable\ndescription: Personal memory CLI.\nverified_at: 2026-12-20T00:00:00Z\nupdated_at: 2026-12-25T00:00:00Z\nstale_after: 2026-12-21\n---\n\n# Nota\n\nSee [[Broken]] and [missing](../concepts/none.md), but `[[code]]` is ignored.\n",
+        )
+        .unwrap();
+
+        let report = check_vault(&vault, "2026-12-29".parse().unwrap()).unwrap();
+        assert_eq!(report.error_count(), 2);
+        assert_eq!(report.changed_since_verified, 1);
+        assert_eq!(report.stale_pages, 1);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.message.contains("forbidden wikilink `[[Broken]]`"))
+        );
+        assert!(report.issues.iter().any(|i| {
+            i.message
+                .contains("broken relative link `../concepts/none.md`")
+        }));
+    }
+
+    #[test]
+    fn render_is_deterministic_idempotent_and_preserves_manual_notes() {
+        let vault = temp_vault("render");
+        let store = Store::new(vault.join("data"), "hyperion".into());
+        store
+            .append(
+                "Pinax".into(),
+                By::You,
+                Body::Name(Name {
+                    is: "Personal reading library.".into(),
+                    also: vec!["πίναιξ".into()],
+                    see: Some("~/src/pinax".into()),
+                    gone: false,
+                }),
+            )
+            .unwrap();
+        store
+            .append(
+                "l-1234".into(),
+                By::Agent,
+                Body::Log(Log {
+                    what: "Unified fleet on nix-config".into(),
+                    tags: vec!["fleet".into()],
+                    see: None,
+                    from: None,
+                    day: Some("2026-12-29".parse().unwrap()),
+                }),
+            )
+            .unwrap();
+
+        let entries = store.load().unwrap();
+        let first = render_vault(&vault, &entries).unwrap();
+        assert!(!first.written.is_empty());
+
+        // Append manual prose below the daily marker and confirm re-render preserves it.
+        let daily_path = vault.join("daily/2026-12-29.md");
+        let mut daily = fs::read_to_string(&daily_path).unwrap();
+        daily.push_str("\n## Personal notes\n\nKeep this manual note intact.\n");
+        fs::write(&daily_path, &daily).unwrap();
+
+        let second = render_vault(&vault, &entries).unwrap();
+        assert!(second.written.is_empty());
+        assert!(
+            fs::read_to_string(&daily_path)
+                .unwrap()
+                .contains("Keep this manual note intact.")
+        );
+
+        let check = check_vault(&vault, "2026-12-29".parse().unwrap()).unwrap();
+        assert_eq!(check.error_count(), 0, "{:?}", check.issues);
+    }
+}

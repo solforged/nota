@@ -1,19 +1,22 @@
-//! `nota`: names, saved items, FSRS cards, and past sessions, for one person and their agents.
+//! `nota`: names, saved items, FSRS cards, activity logs, and OKF v0.3 wiki tooling
+//! for one person and their agents.
 
+mod digest;
 mod fsrs;
 mod record;
 mod store;
+mod wiki;
 
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, ErrorKind, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use jiff::{Timestamp, ZonedDateTime, civil::Date, tz::TimeZone};
+use jiff::{SignedDuration, Timestamp, ZonedDateTime, civil::Date, tz::TimeZone};
 use serde_json::json;
 
 use fsrs::{
@@ -22,13 +25,16 @@ use fsrs::{
 };
 use record::{FIND_HEADER, ID_PREFIX, Places};
 use store::{
-    Body, By, CARD_MAX, Card, DECK_MAX, Entries, Entry, LINE_MAX, Name, QUOTE_MAX, Save, State,
-    Store, multiline, one_line,
+    Body, By, CARD_MAX, Card, DECK_MAX, Entries, Entry, LINE_MAX, Log, Name, QUOTE_MAX, Save,
+    State, Store, TAG_MAX, multiline, one_line,
 };
+use wiki::{Severity, WakeMode};
 
 const HITS: usize = 10;
+const COMPILER_STALE_HOURS: i64 = 48;
 
-/// Names, saved items, FSRS cards, and past sessions. Alone, it lists what is waiting.
+/// Names, saved items, FSRS cards, activity logs, and OKF v0.3 wiki tooling.
+/// Alone, it lists what is waiting.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -40,21 +46,29 @@ struct Cli {
 enum Command {
     /// Show what names mean, or define one with --is
     Name(NameArgs),
+    /// Append a high-signal milestone to the activity log, or list recent log entries
+    Log(LogArgs),
     /// Save something for later, or change a saved item by its ID
     Save(SaveArgs),
     /// Manage FSRS flash cards
     Card(CardCmd),
     /// Review due flash cards with FSRS-4.5
     Review(ReviewArgs),
-    /// Search past sessions, Markdown notes, saved items, cards, and names
+    /// Extract scrubbed conversational digests from local sessions into data/digest/
+    Digest(DigestArgs),
+    /// Deterministically render daily logs, entities/glossary.md, and OKF index.md maps
+    Render,
+    /// Validate OKF v0.3 frontmatter, strict relative links, trust expiry, and staleness
+    Check(CheckArgs),
+    /// Search past sessions, Markdown notes, logs, saved items, cards, and names
     Find {
         /// Words to look for; a match has all of them, in any order
         #[arg(required = true)]
         words: Vec<String>,
     },
-    /// Show a search result, saved item, card, or name in full
+    /// Show a search result, saved item, log entry, card, or name in full
     Open {
-        /// A pointer from `nota find`, a saved item's ID, a card's ID, or a name
+        /// A pointer from `nota find`, a saved item's ID, a log ID, a card's ID, or a name
         what: String,
         /// Messages to show before and after
         #[arg(short = 'C', long, default_value_t = 0)]
@@ -69,16 +83,42 @@ enum Command {
         /// Wrap it the way this harness's hooks expect
         #[arg(long)]
         harness: Option<Harness>,
+        /// Orientation detail level (auto selects thin inside git repos, rich outside/in vault)
+        #[arg(long, value_enum, default_value_t = RulesMode::Auto)]
+        mode: RulesMode,
     },
-    /// Print one waiting item and/or due card count for the human; for harnesses
+    /// Print waiting saves, due cards, compiler status, and pending drafts for the human
     #[command(hide = true)]
     Reminder,
+    /// Pack uncompiled log entries and digests for the background compiler
+    #[command(hide = true)]
+    CompilePack(CompilePackArgs),
+    /// Record compiler completion status, advance watermarks, and prune old digests
+    #[command(hide = true)]
+    CompileFinish(CompileFinishArgs),
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Harness {
     Claude,
     Agy,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum RulesMode {
+    Auto,
+    Thin,
+    Rich,
+}
+
+impl From<RulesMode> for WakeMode {
+    fn from(value: RulesMode) -> Self {
+        match value {
+            RulesMode::Auto => WakeMode::Auto,
+            RulesMode::Thin => WakeMode::Thin,
+            RulesMode::Rich => WakeMode::Rich,
+        }
+    }
 }
 
 impl Harness {
@@ -109,6 +149,24 @@ struct NameArgs {
     /// Stop showing this name
     #[arg(long, conflicts_with_all = ["is", "also", "see"])]
     gone: bool,
+}
+
+#[derive(Args)]
+struct LogArgs {
+    /// One-line milestone, decision, finding, or personal thread (omit to list recent entries)
+    what: Option<String>,
+    /// Topic tag; repeat for more
+    #[arg(long = "tag")]
+    tags: Vec<String>,
+    /// Related wiki path, file path, or URL
+    #[arg(long)]
+    see: Option<String>,
+    /// Date to record under or filter by (YYYY-MM-DD)
+    #[arg(long, value_name = "DATE")]
+    date: Option<Date>,
+    /// Maximum entries to show when listing
+    #[arg(long, default_value_t = 20)]
+    limit: usize,
 }
 
 #[derive(Args)]
@@ -259,6 +317,49 @@ struct ReviewArgs {
     undo: Option<String>,
 }
 
+#[derive(Args)]
+struct DigestArgs {
+    /// Host-local watermark state file (defaults to $XDG_STATE_HOME/nota/digest-state.json)
+    #[arg(long)]
+    state: Option<PathBuf>,
+    /// Skip session files modified more recently than this many seconds
+    #[arg(long, default_value_t = 120)]
+    min_age_secs: i64,
+    /// Ignore untracked sessions older than this many days
+    #[arg(long, default_value_t = 14)]
+    lookback_days: i64,
+}
+
+#[derive(Args)]
+struct CheckArgs {
+    /// Treat warnings (stale pages, changed since verified, missing superseded_by) as errors
+    #[arg(long)]
+    strict: bool,
+}
+
+#[derive(Args)]
+struct CompilePackArgs {
+    /// Maximum bytes of packed Markdown payload
+    #[arg(long, default_value_t = 120_000)]
+    max_bytes: usize,
+    /// Write watermark manifest JSON to this path
+    #[arg(long)]
+    manifest_out: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct CompileFinishArgs {
+    /// Mark compile run as succeeded and advance watermarks
+    #[arg(long, conflicts_with = "fail", required_unless_present = "fail")]
+    ok: bool,
+    /// Mark compile run as failed with this error message (watermarks stay unchanged)
+    #[arg(long, conflicts_with = "ok", required_unless_present = "ok")]
+    fail: Option<String>,
+    /// Watermark manifest produced by `nota compile-pack`
+    #[arg(long)]
+    manifest: Option<PathBuf>,
+}
+
 struct Session {
     id: String,
     pointer: String,
@@ -294,6 +395,12 @@ fn non_empty_env(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn default_digest_state_path(home: &Path) -> PathBuf {
+    non_empty_env("XDG_STATE_HOME")
+        .unwrap_or_else(|| home.join(".local/state"))
+        .join("nota/digest-state.json")
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if is_disabled() {
@@ -314,24 +421,97 @@ fn main() -> Result<()> {
         .unwrap_or("unknown")
         .to_string();
     let store = Store::new(vault.join("data"), host);
-    let places = Places { home, vault };
+    let places = Places {
+        home: home.clone(),
+        vault: vault.clone(),
+    };
 
     let output = match cli.command {
         None => overview(&store)?,
         Some(Command::Name(args)) => name(&store, args)?,
+        Some(Command::Log(args)) => log_cmd(&store, args)?,
         Some(Command::Save(args)) => save(&store, args)?,
         Some(Command::Card(cmd)) => card(&store, cmd)?,
         Some(Command::Review(args)) => review(&store, args)?,
+        Some(Command::Digest(args)) => {
+            let state_path = args
+                .state
+                .unwrap_or_else(|| default_digest_state_path(&home));
+            let summary = digest::extract_digests(
+                &store,
+                &places,
+                &state_path,
+                args.min_age_secs,
+                args.lookback_days,
+                Timestamp::now(),
+            )?;
+            format!(
+                "exported {} sessions ({} turns, {} active skipped)\n",
+                summary.sessions_exported, summary.turns_exported, summary.skipped_active
+            )
+        }
+        Some(Command::Render) => {
+            let entries = store.load()?;
+            let report = wiki::render_vault(&vault, &entries)?;
+            format!(
+                "rendered {} updated, {} unchanged\n",
+                report.written.len(),
+                report.unchanged
+            )
+        }
+        Some(Command::Check(args)) => check_cmd(&vault, args.strict, today())?,
         Some(Command::Find { words }) => find(&store, &places, &words)?,
         Some(Command::Open { what, context }) => open(&store, &places, &what, context)?,
-        Some(Command::Rules { subagent, harness }) => {
-            let rules = rules(&store.load()?, subagent);
+        Some(Command::Rules {
+            subagent,
+            harness,
+            mode,
+        }) => {
+            let cwd = env::current_dir().unwrap_or_else(|_| home.clone());
+            let rules = rules(&store.load()?, &vault, subagent, mode.into(), &cwd);
             match harness {
                 Some(harness) => harness.wrap(&rules),
                 None => rules,
             }
         }
-        Some(Command::Reminder) => reminder(&store, today(), Timestamp::now())?.unwrap_or_default(),
+        Some(Command::Reminder) => {
+            reminder(&store, &vault, today(), Timestamp::now())?.unwrap_or_default()
+        }
+        Some(Command::CompilePack(args)) => {
+            let entries = store.load()?;
+            let (packed, _) = digest::compile_pack(
+                &store,
+                &entries,
+                args.max_bytes,
+                args.manifest_out.as_deref(),
+            )?;
+            packed
+        }
+        Some(Command::CompileFinish(args)) => {
+            let (status, pruned) = digest::compile_finish(
+                &store,
+                &vault,
+                args.ok,
+                args.fail,
+                args.manifest.as_deref(),
+                today(),
+                Timestamp::now(),
+            )?;
+            if status.ok {
+                format!(
+                    "compile ok ({} draft, {} stale, {} changed since verified, {} digests pruned)\n",
+                    status.draft_count,
+                    status.stale_count,
+                    status.changed_since_verified,
+                    pruned.len()
+                )
+            } else {
+                format!(
+                    "compile failed: {}\n",
+                    status.error.as_deref().unwrap_or("unknown error")
+                )
+            }
+        }
     };
     match io::stdout().write_all(output.as_bytes()) {
         Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(()),
@@ -374,7 +554,7 @@ fn due_count(entries: &Entries, stages: &BTreeMap<String, CardStage>, now: Times
         .count()
 }
 
-fn reminder(store: &Store, today: Date, now: Timestamp) -> Result<Option<String>> {
+fn reminder(store: &Store, vault: &Path, today: Date, now: Timestamp) -> Result<Option<String>> {
     let entries = store.load()?;
     let reviews = store.load_reviews()?;
     let stages = replay_events(&reviews, &FsrsConfig::default());
@@ -399,6 +579,58 @@ fn reminder(store: &Store, today: Date, now: Timestamp) -> Result<Option<String>
         let noun = if due == 1 { "card" } else { "cards" };
         let _ = writeln!(out, "{due} {noun} due (`nota review`).");
     }
+
+    if let Some(status) = store.load_compiler_status()? {
+        if !status.ok {
+            let when = status
+                .last_run_at
+                .map(|ts| day(ts).to_string())
+                .unwrap_or_else(|| "unknown".into());
+            let reason = status.error.as_deref().unwrap_or("unknown error");
+            let _ = writeln!(
+                out,
+                "Wiki compiler failed on {} ({when}): {reason}",
+                status.host
+            );
+        } else if let Some(last_ok) = status.last_ok_at {
+            let age = now.duration_since(last_ok);
+            if age > SignedDuration::from_hours(COMPILER_STALE_HOURS) {
+                let days = age.as_hours() / 24;
+                let _ = writeln!(
+                    out,
+                    "Wiki compiler on {} hasn't succeeded in {days} days.",
+                    status.host
+                );
+            }
+        }
+    }
+
+    if vault.exists()
+        && let Ok(report) = wiki::check_vault(vault, today)
+    {
+        let mut bits = Vec::new();
+        if report.draft_pages > 0 {
+            let noun = if report.draft_pages == 1 {
+                "draft page"
+            } else {
+                "draft pages"
+            };
+            bits.push(format!("{} {noun}", report.draft_pages));
+        }
+        if report.changed_since_verified > 0 {
+            bits.push(format!(
+                "{} changed since verified",
+                report.changed_since_verified
+            ));
+        }
+        if report.stale_pages > 0 {
+            bits.push(format!("{} stale", report.stale_pages));
+        }
+        if !bits.is_empty() {
+            let _ = writeln!(out, "Wiki: {} (`nota check` / `/tend`).", bits.join(", "));
+        }
+    }
+
     Ok((!out.is_empty()).then_some(out))
 }
 
@@ -418,9 +650,15 @@ fn overview(store: &Store) -> Result<String> {
     }
     let due = due_count(&entries, &stages, now);
     let cards = entries.active_cards().count();
+    let logs = entries.logs().count();
+    let log_suffix = if logs > 0 {
+        format!(", {logs} logs")
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "{} waiting, {} saved in all, {} names, {} due / {} cards",
+        "{} waiting, {} saved in all, {} names, {} due / {} cards{log_suffix}",
         waiting.len(),
         entries.saves().count(),
         entries.names().count(),
@@ -430,9 +668,10 @@ fn overview(store: &Store) -> Result<String> {
     Ok(out)
 }
 
-fn rules(entries: &Entries, subagent: bool) -> String {
-    let mut out = "# Nota\n\n`nota` keeps names, saved items, flash cards, and past sessions.\n\n"
-        .to_string();
+fn rules(entries: &Entries, vault: &Path, subagent: bool, mode: WakeMode, cwd: &Path) -> String {
+    let mut out =
+        "# Nota\n\n`nota` keeps names, saved items, flash cards, activity logs, past sessions, and the OKF v0.3 wiki.\n\n"
+            .to_string();
     let names: Vec<&str> = sorted_names(entries)
         .iter()
         .map(|(entry, _)| entry.id.as_str())
@@ -450,16 +689,46 @@ fn rules(entries: &Entries, subagent: bool) -> String {
     );
     if !subagent {
         out.push_str(MAIN_AGENT_RULES);
+        let orientation = wiki::wake_context(vault, mode, cwd);
+        out.push_str(&orientation);
     }
     out
 }
 
 const MAIN_AGENT_RULES: &str = r#"- When you encounter an unlisted local proper noun (a host, personal repo, custom tool, or cross-project term a fresh model wouldn't know or would misread), define it while piggybacking on a shell step you're already running: `nota name <name> --is "<one-line meaning>"`. Never add repo-internal symbols, flags, or filenames.
+- When a session reaches a high-signal milestone (a cross-project decision, architectural trade-off, solved root cause, or substantive personal thread — 0–3 lines per session, never routine edits, test runs, or git commits), log it while piggybacking on a shell step: `nota log "<one-line milestone>" [--tag <topic>] [--see <path>]`.
 - Asked to save something for later? Do that the same way: `nota save "<what>" --why "<their reason>"`. Save only what the user asks you to.
 - Asked to make a flash card? Use `nota card add --prompt "<prompt>" --answer "<answer>"` (optionally `--deck "<deck>"`).
-- The user may be shown a saved item or due-card count when a session starts; you aren't. If they mention a saved item, `nota` lists what's waiting. Then `nota save <id>` with `--done`, `--drop`, or `--later <date>` (in three days, unless they say).
-- Plain Markdown notes live in `$MEMORY_DIR` (`~/wiki`). Edit them only when asked.
+- The user may be shown a saved item, due-card count, compiler status, or draft wiki count when a session starts; you aren't. If they mention a saved item, `nota` lists what's waiting. Then `nota save <id>` with `--done`, `--drop`, or `--later <date>` (in three days, unless they say).
+- Personal OKF v0.3 wiki lives in `$MEMORY_DIR` (`~/wiki`). Read relevant pages from the wiki map before answering exploratory, planning, or personal questions; edit wiki Markdown directly only when asked or during `/tend`, using YAML frontmatter with `type:` and relative Markdown links (never `[[wikilinks]]`), then verify with `nota check`.
 "#;
+
+fn check_cmd(vault: &Path, strict: bool, today: Date) -> Result<String> {
+    let report = wiki::check_vault(vault, today)?;
+    let mut out = String::new();
+    for issue in &report.issues {
+        let label = match issue.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        };
+        let _ = writeln!(
+            out,
+            "{}:{}: {label}: {}",
+            issue.path, issue.line, issue.message
+        );
+    }
+    let errors = report.error_count();
+    let warnings = report.warning_count();
+    let _ = writeln!(
+        out,
+        "{} pages checked ({} draft, {} stable, {} errors, {} warnings)",
+        report.pages_checked, report.draft_pages, report.stable_pages, errors, warnings
+    );
+    if errors > 0 || (strict && warnings > 0) {
+        bail!("{out}");
+    }
+    Ok(out)
+}
 
 fn sorted_names(entries: &Entries) -> Vec<(&Entry, &Name)> {
     let mut names: Vec<_> = entries.names().collect();
@@ -521,6 +790,64 @@ fn name(store: &Store, args: NameArgs) -> Result<String> {
     let done = if name.gone { "hidden" } else { "defined" };
     store.append(id.clone(), by(), Body::Name(name))?;
     Ok(format!("{id} {done}\n"))
+}
+
+fn log_cmd(store: &Store, args: LogArgs) -> Result<String> {
+    let entries = store.load()?;
+    let Some(raw_what) = args.what else {
+        let mut logs: Vec<(&Entry, &Log)> = entries
+            .logs()
+            .filter(|(entry, log)| {
+                args.date
+                    .is_none_or(|want| log.day.unwrap_or_else(|| day(entry.ts)) == want)
+            })
+            .collect();
+        logs.reverse();
+        logs.truncate(args.limit);
+        let mut out = String::new();
+        for (entry, log) in logs {
+            let d = log.day.unwrap_or_else(|| day(entry.ts));
+            let tags = if log.tags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", log.tags.join(", "))
+            };
+            let _ = writeln!(
+                out,
+                "{}  {}  {}  {}{tags}",
+                entry.id, d, entry.host, log.what
+            );
+        }
+        return Ok(out);
+    };
+
+    let what = one_line("the log entry", &raw_what, LINE_MAX)?;
+    let mut tags = Vec::new();
+    for raw_tag in args.tags {
+        let tag = one_line("--tag", &raw_tag, TAG_MAX)?;
+        if !tags.contains(&tag) {
+            tags.push(tag);
+        }
+    }
+    let see = args
+        .see
+        .as_deref()
+        .map(|s| one_line("--see", s, LINE_MAX))
+        .transpose()?;
+    let from = session().map(|s| s.pointer);
+    let id = new_id("l-", |id| entries.log(id).is_some());
+    store.append(
+        id.clone(),
+        by(),
+        Body::Log(Log {
+            what,
+            tags,
+            see,
+            from,
+            day: args.date,
+        }),
+    )?;
+    Ok(format!("{id} logged\n"))
 }
 
 fn is_prefixed_id(prefix: &str, text: &str) -> bool {
@@ -1065,6 +1392,20 @@ fn show_save(entry: &Entry, save: &Save) -> String {
     out
 }
 
+fn show_log(entry: &Entry, log: &Log) -> String {
+    let d = log.day.unwrap_or_else(|| day(entry.ts));
+    let mut out = format!("{}  {}  {}  log\n{}\n", entry.id, d, entry.host, log.what);
+    if !log.tags.is_empty() {
+        let _ = writeln!(out, "tags: {}", log.tags.join(", "));
+    }
+    for (label, value) in [("see", &log.see), ("from", &log.from)] {
+        if let Some(value) = value {
+            let _ = writeln!(out, "{label}: {value}");
+        }
+    }
+    out
+}
+
 fn show_card(entry: &Entry, card: &Card, stage: CardStage, now: Timestamp) -> String {
     let status = if card.suspended {
         "suspended".into()
@@ -1131,6 +1472,17 @@ fn find(store: &Store, places: &Places, words: &[String]) -> Result<String> {
     }) {
         let _ = writeln!(out, "{}", definition(entry, name));
     }
+    for (entry, log) in entries.logs() {
+        if has_all(&format!(
+            "{} {} {}",
+            log.what,
+            log.tags.join(" "),
+            log.see.as_deref().unwrap_or("")
+        )) {
+            let d = log.day.unwrap_or_else(|| day(entry.ts));
+            let _ = writeln!(out, "{}  {d}  log: {}", entry.id, log.what);
+        }
+    }
     for (entry, save) in entries.saves() {
         if has_all(&format!(
             "{} {} {}",
@@ -1177,6 +1529,9 @@ fn open(store: &Store, places: &Places, what: &str, context: usize) -> Result<St
     if let Some((entry, save)) = entries.save(what) {
         return Ok(show_save(entry, save));
     }
+    if let Some((entry, log)) = entries.log(what) {
+        return Ok(show_log(entry, log));
+    }
     if let Some((entry, card)) = entries.card(what) {
         let reviews = store.load_reviews()?;
         let stages = replay_events(&reviews, &FsrsConfig::default());
@@ -1190,7 +1545,7 @@ fn open(store: &Store, places: &Places, what: &str, context: usize) -> Result<St
         .rsplit_once(':')
         .and_then(|(id, line)| Some((id, line.parse::<usize>().ok()?)));
     let Some((id, line)) = pointer else {
-        bail!("{what} is not a pointer, a saved item, a card, or a name");
+        bail!("{what} is not a pointer, a saved item, a log entry, a card, or a name");
     };
     if id.contains('/') {
         bail!("{id} is a file; read it directly, at line {line}");
@@ -1218,16 +1573,19 @@ fn open(store: &Store, places: &Places, what: &str, context: usize) -> Result<St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use store::CompilerStatus;
 
-    fn store(test: &str) -> Store {
-        let dir = env::temp_dir().join(format!("nota-{test}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        Store::new(dir, "h".into())
+    fn vault_store(test: &str) -> (PathBuf, Store) {
+        let vault = env::temp_dir().join(format!("nota-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&vault);
+        std::fs::create_dir_all(&vault).unwrap();
+        let store = Store::new(vault.join("data"), "h".into());
+        (vault, store)
     }
 
     #[test]
     fn looking_up_several_names_changes_none_of_them() {
-        let store = store("lookup");
+        let (_, store) = vault_store("lookup");
         let run = |args: &[&str]| {
             let cli = Cli::parse_from([&["nota", "name"], args].concat());
             let Some(Command::Name(args)) = cli.command else {
@@ -1246,46 +1604,71 @@ mod tests {
     }
 
     #[test]
-    fn reminder_combines_rotating_save_and_due_cards() {
-        let store = store("reminder");
+    fn reminder_combines_saves_cards_compiler_errors_and_wiki_drafts() {
+        let (vault, store) = vault_store("reminder");
         let now = Timestamp::now();
         assert_eq!(
-            reminder(&store, "2027-01-04".parse().unwrap(), now).unwrap(),
+            reminder(&store, &vault, "2027-01-04".parse().unwrap(), now).unwrap(),
             None
         );
 
-        let save_entry = Save {
-            what: "obshchina".into(),
-            why: None,
-            from: None,
-            quote: None,
-            state: State::Open,
-        };
         store
-            .append("s-0001".into(), By::You, Body::Save(save_entry))
+            .append(
+                "s-0001".into(),
+                By::You,
+                Body::Save(Save {
+                    what: "obshchina".into(),
+                    why: None,
+                    from: None,
+                    quote: None,
+                    state: State::Open,
+                }),
+            )
             .unwrap();
-        let card_entry = Card {
-            prompt: "Q".into(),
-            answer: "A".into(),
-            deck: None,
-            notes: None,
-            from: None,
-            suspended: false,
-        };
         store
-            .append("c-0001".into(), By::You, Body::Card(card_entry))
+            .append(
+                "c-0001".into(),
+                By::You,
+                Body::Card(Card {
+                    prompt: "Q".into(),
+                    answer: "A".into(),
+                    deck: None,
+                    notes: None,
+                    from: None,
+                    suspended: false,
+                }),
+            )
             .unwrap();
+        store
+            .save_compiler_status(&CompilerStatus {
+                host: "amarna".into(),
+                last_run_at: Some(now),
+                last_ok_at: None,
+                ok: false,
+                error: Some("omp timed out".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        std::fs::create_dir_all(vault.join("concepts")).unwrap();
+        std::fs::write(
+            vault.join("concepts/okf.md"),
+            "---\ntype: concept\nstatus: draft\ndescription: OKF draft.\n---\n\n# OKF\n",
+        )
+        .unwrap();
 
-        let text = reminder(&store, "2027-01-04".parse().unwrap(), now)
+        let text = reminder(&store, &vault, "2027-01-04".parse().unwrap(), now)
             .unwrap()
             .unwrap();
         assert!(text.contains("You saved: obshchina"));
         assert!(text.contains("1 card due (`nota review`)."));
+        assert!(text.contains("Wiki compiler failed on amarna"));
+        assert!(text.contains("omp timed out"));
+        assert!(text.contains("Wiki: 1 draft page (`nota check` / `/tend`)."));
     }
 
     #[test]
     fn card_promote_marks_save_done_and_review_undo_restores_due() {
-        let store = store("promote");
+        let (_, store) = vault_store("promote");
         store
             .append(
                 "s-0001".into(),

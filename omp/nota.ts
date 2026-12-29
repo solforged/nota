@@ -10,7 +10,8 @@ let hasWarned = false;
 
 function run(ctx: ExtensionContext, ...args: string[]): Promise<string> {
   const { promise, resolve } = Promise.withResolvers<string>();
-  execFile("nota", args, { timeout: 2_000 }, (error, stdout, stderr) => {
+  const cwd = "cwd" in ctx && typeof ctx.cwd === "string" ? ctx.cwd : undefined;
+  execFile("nota", args, { cwd, timeout: 2_000 }, (error, stdout, stderr) => {
     if (error && ctx.hasUI && !hasWarned) {
       hasWarned = true;
       const reason = stderr.trim().split("\n")[0] || error.message;

@@ -1,38 +1,37 @@
 # Nota Specification
 
-Memory for one person and the agents they work with, stored in one plain-text folder (`~/wiki`).
+Memory for one person and the agents they work with, stored in one Obsidian-Sync-backed folder (`~/wiki`).
 
-It does four things:
+It combines three layers in one binary:
 
-1. **Names:** tells an agent which local or ambiguous names mean something particular here, and what they mean when it asks.
-2. **Saved items:** keeps what you explicitly ask to keep, and brings it back later.
-3. **Cards:** spaced-repetition flash cards scheduled with pure FSRS-4.5 over an append-only review log.
-4. **The record:** searches past local sessions (`omp`, Claude Code, Antigravity) and plain Markdown notes without summarizing or indexing them.
-
-## What doesn't belong here
-
-| If it's... | It goes in... |
-| --- | --- |
-| Checkable by a machine | Lint, a test, or a hook |
-| A rule that can't be checked | `AGENTS.md`, kept short |
-| A reason behind code | A comment or a commit message |
-| What was done | Git and the session itself |
-| Where a long session left off | The harness's own compaction |
-| Automated transcript summaries | Nowhere |
+1. **Append-only structured logs (OptMem pattern):** local names (`nota name`), high-signal milestones (`nota log`), explicit saved items (`nota save`), and FSRS-4.5 flash cards (`nota card`, `nota review`).
+2. **Cross-host scrubbed digests & deterministic daily views:** periodic `nota digest` extracts compact user/assistant conversational text across `omp`, Claude Code, and Antigravity; `nota render` deterministically builds `daily/YYYY-MM-DD.md`, `entities/glossary.md`, and `index.md` maps.
+3. **Compounding OKF v0.3 LLM wiki:** structured Markdown pages (`projects/`, `concepts/`, `entities/`, `investigations/`, `interests/`, `user.md`, `now.md`, `log.md`) validated by `nota check`, drafted by a single-host compiler (`amarna`), and curated via `/tend`.
 
 ## Storage
 
 ```text
 <vault>/
+  index.md                          OKF v0.3 root index (no `type:`, rendered by `nota render`)
+  log.md                            Compile/tend changelog and suggested updates for stable pages
+  user.md                           Durable user profile (`## Snapshot` & `## Working style` protected)
+  now.md                            Current focus and active threads
+  daily/YYYY-MM-DD.md               Deterministically rendered daily activity logs
+  projects/                         type: project (+ rendered index.md)
+  concepts/                         type: concept (+ rendered index.md)
+  entities/                         type: entity (+ rendered glossary.md & index.md)
+  investigations/                   type: investigation (+ rendered index.md)
+  interests/                        type: interest (+ rendered index.md)
   data/
-    log/<host>-YYYY-MM.jsonl       names, saved items, and card definitions
-    reviews/<host>-YYYY-MM.jsonl   FSRS-4.5 review and undo events
-  **/*.md                          plain Obsidian Markdown notes
+    log/<host>-YYYY-MM.jsonl        names, milestones, saved items, and card definitions
+    reviews/<host>-YYYY-MM.jsonl    FSRS-4.5 review and undo events
+    digest/<host>-YYYY-MM.jsonl     scrubbed conversational session digests
+    state/compiler-status.json      single-writer compiler watermarks and health status
 ```
 
 The vault is `$NOTA_DIR`, else `$MEMORY_DIR`, else `~/wiki`.
 
-A host only appends to its own monthly JSONL files, so Obsidian Sync (`ob` with `unsupported` file types enabled) never hits merge conflicts on structured state. Raw transcripts stay on the machine that created them.
+Each host only appends to its own monthly JSONL files (`data/log/`, `data/reviews/`, `data/digest/`), while one designated host (`amarna`) owns scheduled `nota render` and background compilation so Obsidian Sync (`ob` with `unsupported` file types enabled) avoids merge conflicts. Raw agent transcripts stay local on the machine that created them.
 
 ### Entity log (`data/log/<host>-YYYY-MM.jsonl`)
 
@@ -40,18 +39,20 @@ Each line is one complete JSON entry. An edit appends a new line with the same `
 
 | Field | Kind | Meaning |
 | --- | --- | --- |
-| `id` | all | Canonical name, `s-xxxx` save ID, or `c-xxxx` card ID |
+| `id` | all | Canonical name, `l-xxxx` log ID, `s-xxxx` save ID, or `c-xxxx` card ID |
 | `ts` | all | UTC timestamp, RFC 3339 |
 | `host` | all | Short hostname that wrote the line |
 | `by` | all | `you` or `agent` |
-| `kind` | all | `name`, `save`, or `card` |
+| `kind` | all | `name`, `log`, `save`, or `card` |
 | `is` | `name` | One-line definition (max 200 bytes) |
 | `also` | `name` | Alternate spellings (optional) |
-| `see` | `name` | Path or URL with more detail (optional) |
+| `see` | `name`, `log` | Path, wiki relative path, or URL (optional) |
 | `gone` | `name` | `true` hides the name everywhere (optional) |
-| `what` | `save` | One-line description (max 200 bytes) |
+| `what` | `log`, `save` | One-line description (max 200 bytes) |
+| `tags` | `log` | Topic tags (each max 64 bytes, optional) |
+| `day` | `log` | Explicit local `YYYY-MM-DD` date override (optional) |
 | `why` | `save` | Reason in your words (max 500 bytes, optional) |
-| `from` | `save`, `card` | Pointer, file, URL, or save ID (auto-filled from session when present) |
+| `from` | `log`, `save`, `card` | Pointer, file, URL, or save ID (auto-filled from session when present) |
 | `quote` | `save` | Excerpt up to 500 bytes in case the source disappears (optional) |
 | `state` | `save` | `"open"`, `{"later":{"until":"YYYY-MM-DD"}}`, `"done"`, or `"dropped"` |
 | `prompt` | `card` | Front of the card (max 2000 bytes, newlines allowed) |
@@ -69,8 +70,25 @@ Append-only FSRS-4.5 events folded deterministically by `(ts, host, seq)`:
 
 An `undo` event cancels the matching `(card_id, target_ts)` review event before folding, so logs stay strictly immutable.
 
+### Scrubbed session digests (`data/digest/<host>-YYYY-MM.jsonl`)
+
+- `nota digest` tracks per-host file line watermarks in `$XDG_STATE_HOME/nota/digest-state.json`.
+- Exports only user/assistant conversational text (no tool calls, tool outputs, thinking blocks, or `<!-- nota-compile -->` compiler self-sessions), redacting recognizable secret patterns and capping turn lengths.
+- Writes into the current UTC month (`<host>-YYYY-MM.jsonl`) so closed past months are never reopened after pruning.
+- `nota compile-finish --ok` auto-prunes closed past-month digest files older than 30 days once every contained entry is watermarked compiled.
+
+### OKF v0.3 validation (`nota check`)
+
+- Every non-reserved `.md` file must begin with YAML frontmatter containing a non-empty `type:` field.
+- Reserved `index.md`, subdirectory `index.md`, and `log.md` must not declare `type:`; root `index.md` must declare `okf_version: "0.3"`.
+- Internal links must be standard relative Markdown links pointing to existing files inside the vault; `[[wikilinks]]` and leading-`/` internal links are rejected.
+- Trust expiry (`updated_at` / `generated.at` newer than `verified_at`), `stale_after` dates before today, and deprecated pages without `superseded_by` are reported as warnings (or errors under `--strict`).
+
 ## Harness contract
 
-- **Agents (`nota rules`):** receive only the sorted list of active names plus brief command instructions once per context window (prompt cache stays stable). Subagents (`--subagent`) get lookup and search instructions only.
-- **Human (`nota reminder`):** shown quietly at the start of a new interactive session outside the agent's context (one rotating waiting save and/or due-card count). Costs zero tokens.
+- **Agents (`nota rules [--mode auto|thin|rich]`):** injected once per context window so prompt caches stay stable.
+  - **Thin mode** (inside a git repo outside `~/wiki`): sorted active names, command instructions, `user.md` `## Snapshot`, `now.md`, and root `index.md`.
+  - **Rich mode** (outside a git repo, or inside `~/wiki`): thin mode plus the 2 most recent `daily/` logs.
+  - **Subagents (`--subagent`):** read-only lookup/search instructions and sorted active names only.
+- **Human (`nota reminder`):** shown quietly at the start of a new interactive session outside the agent's context (rotating waiting save, due FSRS cards, compiler failures or >48h staleness from `data/state/compiler-status.json`, and pending `draft`/stale/changed-since-verified wiki pages). Costs zero tokens.
 - **Escape hatch:** `NOTA_DISABLE=1` or `MEMO_DISABLE=1` silences harness hooks and refuses interactive commands.

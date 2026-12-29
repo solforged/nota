@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo
 ZONE = "America/New_York"
 HOST = socket.gethostname().split(".")[0]
 SAVE_ID = "s-[2-9a-hjkmnp-tv-z]{4}"
+LOG_ID = "l-[2-9a-hjkmnp-tv-z]{4}"
 CARD_ID = "c-[2-9a-hjkmnp-tv-z]{4}"
 SESSION = "01a29b86-1160-77ad-af85-42108798920e"
 SHORT = "01a29b86-1160"
@@ -76,10 +77,11 @@ class Home:
             env["TZDIR"] = zoneinfo
         return env | extra
 
-    def run(self, *args, stdin=None, **env):
+    def run(self, *args, stdin=None, cwd=None, **env):
         done = subprocess.run(
             [self.program, *args],
             env=self.env(env),
+            cwd=cwd,
             input=stdin.encode() if isinstance(stdin, str) else stdin,
             capture_output=True,
             timeout=30,
@@ -87,13 +89,13 @@ class Home:
         )
         return Ran(done.returncode, done.stdout.decode(), done.stderr.decode())
 
-    def prints(self, *args, stdin=None, **env):
-        ran = self.run(*args, stdin=stdin, **env)
+    def prints(self, *args, stdin=None, cwd=None, **env):
+        ran = self.run(*args, stdin=stdin, cwd=cwd, **env)
         equal((ran.code, ran.err), (0, ""))
         return ran.out
 
-    def refuses(self, reason, *args, **env):
-        ran = self.run(*args, **env)
+    def refuses(self, reason, *args, cwd=None, **env):
+        ran = self.run(*args, cwd=cwd, **env)
         equal((ran.code, ran.out), (1, ""))
         includes(ran.err, reason)
 
@@ -510,7 +512,187 @@ def open_handles_pointers_context_and_errors(home):
     includes(out, f"## {SHORT}:4  2026-12-22 12:05  tool output\nthree\n")
     home.refuses("no session ffff here", "open", "ffff:1")
     home.refuses("/x/a.md is a file; read it directly, at line 3", "open", "/x/a.md:3")
-    home.refuses("zebra is not a pointer, a saved item, a card, or a name", "open", "zebra")
+    home.refuses(
+        "zebra is not a pointer, a saved item, a log entry, a card, or a name",
+        "open",
+        "zebra",
+    )
+
+
+# Activity log, rendering, OKF check, digest, compile plumbing, and thin/rich wake
+
+
+@case
+def log_entries_are_recorded_searchable_and_rendered_deterministically(home):
+    out = home.prints(
+        "log",
+        "Unified fleet on nix-config",
+        "--tag",
+        "fleet",
+        "--tag",
+        "nix",
+        "--date",
+        "2026-12-29",
+    )
+    equal(bool(re.fullmatch(f"{LOG_ID} logged\n", out)), True)
+    log_id = out.split()[0]
+
+    includes(home.prints("log", "--date", "2026-12-29"), f"{log_id}  2026-12-29  {HOST}  Unified fleet on nix-config [fleet, nix]")
+    includes(home.prints("open", log_id), f"{log_id}  2026-12-29  {HOST}  log\nUnified fleet on nix-config\ntags: fleet, nix\n")
+    includes(home.prints("find", "Unified", "fleet"), f"{log_id}  2026-12-29  log: Unified fleet on nix-config\n")
+
+    home.prints("name", "Amarna", "--is", "Bare-metal NixOS workstation.", "--see", "~/src/nix-config")
+    home.write(
+        "wiki/projects/nix-config.md",
+        "---\ntype: project\nstatus: stable\ndescription: Unified fleet configuration.\ngenerated:\n  by: human:sol\n  at: 2026-12-29T12:00:00Z\n---\n\n# Nix config\n\nSee [Glossary](../entities/glossary.md).\n",
+    )
+
+    first = home.prints("render")
+    includes(first, "rendered ")
+    equal(home.prints("render"), "rendered 0 updated, 6 unchanged\n")
+
+    # Daily log preserves manual prose outside markers across re-renders.
+    daily_path = home.root / "wiki/daily/2026-12-29.md"
+    daily_text = daily_path.read_text()
+    includes(daily_text, "Unified fleet on nix-config [fleet, nix]")
+    includes(daily_text, "[Nix config](../projects/nix-config.md) (`stable`)")
+    daily_path.write_text(daily_text + "\n## Manual note\n\nHandwritten context.\n")
+    equal(home.prints("render"), "rendered 0 updated, 6 unchanged\n")
+    includes(daily_path.read_text(), "Handwritten context.")
+
+    includes((home.root / "wiki/entities/glossary.md").read_text(), "- **Amarna** — Bare-metal NixOS workstation. (`~/src/nix-config`)")
+    includes((home.root / "wiki/index.md").read_text(), 'okf_version: "0.3"')
+    includes(home.prints("check"), "0 errors, 0 warnings")
+
+
+@case
+def check_enforces_okf_frontmatter_relative_links_and_trust_expiry(home):
+    home.write("wiki/index.md", "---\nokf_version: \"0.3\"\ntitle: Wiki\n---\n\n# Wiki\n")
+    home.write("wiki/log.md", "---\ntype: log\n---\n\n# Log\n")
+    home.write(
+        "wiki/concepts/sample.md",
+        "---\ntype: concept\nstatus: stable\nverified_at: 2026-12-20T00:00:00Z\nupdated_at: 2026-12-25T00:00:00Z\nstale_after: 2020-01-01\n---\n\n# Sample\n\nBad [[WikiLink]] and [missing](../projects/none.md).\n",
+    )
+    home.refuses("reserved index.md / log.md must not declare `type:`", "check")
+
+    # Fix errors, leaving only warnings: passes normal check, fails --strict.
+    home.write("wiki/log.md", "# Log\n")
+    home.write(
+        "wiki/concepts/sample.md",
+        "---\ntype: concept\nstatus: stable\nverified_at: 2026-12-20T00:00:00Z\nupdated_at: 2026-12-25T00:00:00Z\nstale_after: 2020-01-01\n---\n\n# Sample\n\nValid link to [Wiki](../index.md).\n",
+    )
+    out = home.prints("check")
+    includes(out, "changed since verified")
+    includes(out, "stale since 2020-01-01")
+    includes(out, "0 errors, 2 warnings")
+    home.refuses("0 errors, 2 warnings", "check", "--strict")
+
+
+@case
+def digest_scrubs_secrets_skips_compiler_sessions_and_compiles_with_pruning(home):
+    fake_tok = "gh" + "p_" + "a" * 30
+    old_time = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    sess = home.omp(
+        said("user", "02:20:00", f"My token is {fake_tok} and I read Thucydides."),
+        said("assistant", "02:21:00", "Noted your reading on Thucydides."),
+        said("toolResult", "02:22:00", "huge tool dump should be excluded"),
+    )
+    os.utime(sess, (datetime.fromisoformat(old_time).timestamp(),) * 2)
+
+    compiler_sess = home.omp(
+        said("user", "02:30:00", "<!-- nota-compile -->\nCompile these notes."),
+        said("assistant", "02:31:00", "Compiled."),
+        session="01a29b86-9999-77ad-af85-42108798920e",
+        project="wiki",
+    )
+    os.utime(compiler_sess, (datetime.fromisoformat(old_time).timestamp(),) * 2)
+
+    state = home.root / "state/digest.json"
+    includes(
+        home.prints("digest", "--state", str(state), "--min-age-secs", "0"),
+        "exported 1 sessions (2 turns, 0 active skipped)\n",
+    )
+    # Re-running digest is incremental and exports zero duplicates.
+    equal(
+        home.prints("digest", "--state", str(state), "--min-age-secs", "0"),
+        "exported 0 sessions (0 turns, 0 active skipped)\n",
+    )
+
+    manifest = home.root / "manifest.json"
+    packed = home.prints("compile-pack", "--manifest-out", str(manifest))
+    includes(packed, "Thucydides")
+    includes(packed, "[REDACTED]")
+    equal(fake_tok in packed, False)
+    equal("huge tool dump" in packed, False)
+    equal("Compile these notes" in packed, False)
+
+    # Record a failure and confirm reminder surfaces it loudly without advancing watermarks.
+    home.prints("compile-finish", "--fail", "omp timed out")
+    includes(home.prints("reminder"), f"Wiki compiler failed on {HOST}")
+    includes(home.prints("reminder"), "omp timed out")
+    includes(home.prints("compile-pack"), "Thucydides")
+
+    # Seed an old closed-month digest covered by the same session to verify 30-day pruning.
+    old_digest = home.root / "wiki/data/digest/other-2020-01.jsonl"
+    old_digest.parent.mkdir(parents=True, exist_ok=True)
+    old_digest.write_text(
+        json.dumps(
+            {
+                "session_id": SESSION,
+                "harness": "omp",
+                "host": HOST,
+                "project": "pinax",
+                "ts": "2020-01-15T12:00:00Z",
+                "up_to_line": 1,
+                "turns": [{"who": "you", "text": "old"}],
+            }
+        )
+        + "\n"
+    )
+
+    finished = home.prints("compile-finish", "--ok", "--manifest", str(manifest))
+    includes(finished, "compile ok")
+    includes(finished, "1 digests pruned")
+    equal(old_digest.exists(), False)
+    equal(home.prints("compile-pack"), "")
+
+
+@case
+def rules_switches_between_thin_in_git_repo_and_rich_outside(home):
+    home.write(
+        "wiki/user.md",
+        "---\ntype: profile\nstatus: stable\n---\n\n# User\n\n## Snapshot\n\nPhilologist and Nix user.\n\n## Working style\n\nHidden in thin wake.\n",
+    )
+    home.write(
+        "wiki/now.md",
+        "---\ntype: status\nstatus: draft\n---\n\n# Now\n\nBuilding nota v2.\n",
+    )
+    home.write(
+        "wiki/index.md",
+        "---\nokf_version: \"0.3\"\ntitle: Wiki\n---\n\n# Wiki\n\n- [Now](now.md)\n",
+    )
+    home.write(
+        "wiki/daily/2026-12-29.md",
+        "---\ntype: daily\nstatus: draft\n---\n\n# 2026-12-29\n\n- Finished grill-me design.\n",
+    )
+
+    repo = home.root / "repo"
+    (repo / ".git").mkdir(parents=True)
+    thin = home.prints("rules", cwd=repo)
+    includes(thin, "Philologist and Nix user.")
+    equal("Hidden in thin wake." in thin, False)
+    includes(thin, "Building nota v2.")
+    includes(thin, "- [Now](now.md)")
+    equal("Finished grill-me design." in thin, False)
+
+    rich = home.prints("rules", cwd=home.root)
+    includes(rich, "Philologist and Nix user.")
+    includes(rich, "Finished grill-me design.")
+
+    # Inside the wiki vault itself, auto selects rich mode even if it has a .git dir.
+    (home.root / "wiki/.git").mkdir()
+    vault_rich = home.prints("rules", cwd=home.root / "wiki")
+    includes(vault_rich, "Finished grill-me design.")
 
 
 @case
