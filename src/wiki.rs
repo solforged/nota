@@ -924,6 +924,58 @@ fn splice_marked(existing: Option<&str>, marker: &str, inner: &str, default_doc:
     default_doc.replace(&format!("{begin}\n{end}"), &block)
 }
 
+/// Escapes inline Markdown and HTML syntax in plain text inserted into rendered
+/// notes, so log entries and page metadata render literally instead of altering
+/// the document (for example `<uid>` being parsed as an HTML tag).
+fn escape_inline(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for (i, &ch) in chars.iter().enumerate() {
+        let paired =
+            |needle: char| (i > 0 && chars[i - 1] == needle) || chars.get(i + 1) == Some(&needle);
+        let escape = match ch {
+            '\\' | '`' | '*' | '[' | ']' | '<' | '>' | '&' | '$' | '#' | '|' => true,
+            // CommonMark keeps underscores between word characters literal.
+            '_' => {
+                !(i > 0
+                    && chars[i - 1].is_alphanumeric()
+                    && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric()))
+            }
+            '~' => paired('~'),
+            '=' => paired('='),
+            '%' => paired('%'),
+            _ => false,
+        };
+        if escape {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Wraps `text` in a CommonMark code span whose fence is longer than any
+/// backtick run inside it.
+fn code_span(text: &str) -> String {
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(longest + 1);
+    let pad = if text.starts_with('`') || text.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    format!("{fence}{pad}{text}{pad}{fence}")
+}
+
 fn format_see(vault: &Path, from_dir: &Path, see: &str) -> String {
     if see.starts_with("http://") || see.starts_with("https://") {
         return format!("[source]({see})");
@@ -932,10 +984,10 @@ fn format_see(vault: &Path, from_dir: &Path, see: &str) -> String {
         let candidate = vault.join(see);
         if candidate.exists() {
             let rel = relative_path(from_dir, Path::new(see));
-            return format!("[{see}]({rel})");
+            return format!("[{}]({rel})", escape_inline(see));
         }
     }
-    format!("`{see}`")
+    code_span(see)
 }
 
 fn relative_path(from_dir: &Path, to_rel: &Path) -> String {
@@ -1031,14 +1083,25 @@ pub fn render_vault(vault: &Path, entries: &Entries) -> Result<RenderReport> {
                 let also = if name.also.is_empty() {
                     String::new()
                 } else {
-                    format!(" _(also: {})_", name.also.join(", "))
+                    let also = name
+                        .also
+                        .iter()
+                        .map(|s| escape_inline(s))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(" _(also: {also})_")
                 };
                 let see = name
                     .see
                     .as_deref()
                     .map(|s| format!(" ({})", format_see(vault, Path::new("entities"), s)))
                     .unwrap_or_default();
-                let _ = writeln!(inner, "- **{}**{also} — {}{see}", entry.id, name.is);
+                let _ = writeln!(
+                    inner,
+                    "- **{}**{also} — {}{see}",
+                    escape_inline(&entry.id),
+                    escape_inline(&name.is)
+                );
             }
         }
         let existing = fs::read_to_string(&glossary_path).ok();
@@ -1097,7 +1160,13 @@ generated:
                 let tags = if log.tags.is_empty() {
                     String::new()
                 } else {
-                    format!(" [{}]", log.tags.join(", "))
+                    let tags = log
+                        .tags
+                        .iter()
+                        .map(|t| escape_inline(t))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(" [{tags}]")
                 };
                 let see = log
                     .see
@@ -1107,7 +1176,9 @@ generated:
                 let _ = writeln!(
                     inner,
                     "- `{hm}` ({}, `{}`) {}{tags}{see}",
-                    entry.host, entry.id, log.what
+                    entry.host,
+                    entry.id,
+                    escape_inline(&log.what)
                 );
             }
             inner.push('\n');
@@ -1125,9 +1196,13 @@ generated:
                 let desc = page
                     .description
                     .as_deref()
-                    .map(|s| format!(" — {s}"))
+                    .map(|s| format!(" — {}", escape_inline(s)))
                     .unwrap_or_default();
-                let _ = writeln!(inner, "- [{}]({link}){status}{desc}", page.title);
+                let _ = writeln!(
+                    inner,
+                    "- [{}]({link}){status}{desc}",
+                    escape_inline(&page.title)
+                );
             }
         }
         let existing = fs::read_to_string(&daily_path).ok();
@@ -1177,15 +1252,19 @@ generated:
                 let desc = page
                     .description
                     .as_deref()
-                    .map(|s| format!(" — {s}"))
+                    .map(|s| format!(" — {}", escape_inline(s)))
                     .unwrap_or_default();
-                let _ = writeln!(inner, "- [{}]({link}){draft}{desc}", page.title);
+                let _ = writeln!(
+                    inner,
+                    "- [{}]({link}){draft}{desc}",
+                    escape_inline(&page.title)
+                );
             }
             if !deprecated.is_empty() {
                 inner.push_str("\n## Deprecated\n\n");
                 for page in &deprecated {
                     let link = relative_path(Path::new(dir), &page.rel);
-                    let _ = writeln!(inner, "- [{}]({link})", page.title);
+                    let _ = writeln!(inner, "- [{}]({link})", escape_inline(&page.title));
                 }
             }
             let sub_index = vault.join(dir).join("index.md");
@@ -1285,9 +1364,13 @@ title: Daily logs
             let desc = page
                 .description
                 .as_deref()
-                .map(|s| format!(" — {s}"))
+                .map(|s| format!(" — {}", escape_inline(s)))
                 .unwrap_or_default();
-            let _ = writeln!(root_inner, "- [{}]({link}){draft}{desc}", page.title);
+            let _ = writeln!(
+                root_inner,
+                "- [{}]({link}){draft}{desc}",
+                escape_inline(&page.title)
+            );
         }
         root_inner.push('\n');
     }
@@ -1565,6 +1648,52 @@ mod tests {
                 .contains("Keep this manual note intact.")
         );
 
+        let check = check_vault(&vault, "2026-12-29".parse().unwrap()).unwrap();
+        assert_eq!(check.error_count(), 0, "{:?}", check.issues);
+    }
+
+    #[test]
+    fn render_escapes_markdown_and_html_in_log_text() {
+        let vault = temp_vault("escape");
+        let store = Store::new(vault.join("data"), "hyperion".into());
+        store
+            .append(
+                "l-5678".into(),
+                By::Agent,
+                Body::Log(Log {
+                    what: "Fixed user/<uid> handling on x86_64 with `ticks` and [brackets]".into(),
+                    tags: vec!["darwin".into()],
+                    see: Some("~/src/example".into()),
+                    from: None,
+                    day: Some("2026-12-29".parse().unwrap()),
+                }),
+            )
+            .unwrap();
+        store
+            .append(
+                "Pinax".into(),
+                By::You,
+                Body::Name(Name {
+                    is: "Handles <uid> paths.".into(),
+                    also: vec![],
+                    see: None,
+                    gone: false,
+                }),
+            )
+            .unwrap();
+
+        let entries = store.load().unwrap();
+        render_vault(&vault, &entries).unwrap();
+
+        let daily = fs::read_to_string(vault.join("daily/2026-12-29.md")).unwrap();
+        assert!(
+            daily.contains(
+                r"Fixed user/\<uid\> handling on x86_64 with \`ticks\` and \[brackets\] [darwin]"
+            ),
+            "{daily}"
+        );
+        let glossary = fs::read_to_string(vault.join("entities/glossary.md")).unwrap();
+        assert!(glossary.contains(r"Handles \<uid\> paths."), "{glossary}");
         let check = check_vault(&vault, "2026-12-29".parse().unwrap()).unwrap();
         assert_eq!(check.error_count(), 0, "{:?}", check.issues);
     }
