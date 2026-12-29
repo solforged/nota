@@ -1139,9 +1139,74 @@ fn scan_concept_pages(vault: &Path) -> Result<Vec<PageMeta>> {
     Ok(pages)
 }
 
+fn generated_block(generator: Option<&str>) -> String {
+    generator
+        .map(|by| format!("generated:\n  by: {by}\n"))
+        .unwrap_or_default()
+}
+
+/// Records the harness and model type that rendered a page in `generated.by`,
+/// inserting the `generated` mapping when the page does not have one yet.
+fn stamp_generated_by(doc: String, by: Option<&str>) -> String {
+    let Some(by) = by else {
+        return doc;
+    };
+    let Some(rest) = doc.strip_prefix("---\n") else {
+        return doc;
+    };
+    let (fm, after) = if let Some(close) = rest.find("\n---\n") {
+        (&rest[..close], &rest[close + 5..])
+    } else if let Some(fm) = rest.strip_suffix("\n---") {
+        (fm, "")
+    } else {
+        return doc;
+    };
+    let mut lines: Vec<String> = fm.split('\n').map(String::from).collect();
+    if let Some(index) = lines
+        .iter()
+        .position(|line| line.trim_end() == "generated:")
+    {
+        let end = lines[index + 1..]
+            .iter()
+            .position(|line| {
+                !line.trim().is_empty() && !matches!(line.chars().next(), Some(' ' | '\t'))
+            })
+            .map_or(lines.len(), |offset| index + 1 + offset);
+        let by_index = (index + 1..end).find(|&line| {
+            matches!(lines[line].chars().next(), Some(' ' | '\t'))
+                && lines[line].trim_start().starts_with("by:")
+        });
+        if let Some(line) = by_index {
+            let indent: String = lines[line]
+                .chars()
+                .take_while(|ch| *ch == ' ' || *ch == '\t')
+                .collect();
+            lines[line] = format!("{indent}by: {by}");
+        } else {
+            lines.insert(index + 1, format!("  by: {by}"));
+        }
+    } else {
+        while lines.last().is_some_and(|line| line.trim().is_empty()) {
+            lines.pop();
+        }
+        lines.push("generated:".into());
+        lines.push(format!("  by: {by}"));
+    }
+    let mut out = String::with_capacity(doc.len() + by.len() + 16);
+    out.push_str("---\n");
+    out.push_str(&lines.join("\n"));
+    out.push_str("\n---\n");
+    out.push_str(after);
+    out
+}
+
 /// Deterministically renders `entities/glossary.md`, `daily/YYYY-MM-DD.md`,
 /// subdirectory `index.md` files, and root `index.md`.
-pub fn render_vault(vault: &Path, entries: &Entries) -> Result<RenderReport> {
+pub fn render_vault(
+    vault: &Path,
+    entries: &Entries,
+    generator: Option<&str>,
+) -> Result<RenderReport> {
     let mut report = RenderReport::default();
     let tz = TimeZone::system();
 
@@ -1180,21 +1245,23 @@ pub fn render_vault(vault: &Path, entries: &Entries) -> Result<RenderReport> {
             }
         }
         let existing = fs::read_to_string(&glossary_path).ok();
-        let default_doc = "\
+        let generated = generated_block(generator);
+        let default_doc = format!(
+            "\
 ---
 type: entity
 status: stable
 description: Canonical local names, hosts, repositories, and cross-project terms.
-generated:
-  by: nota/render
----
+{generated}---
 
 # Glossary
 
 <!-- nota:begin glossary -->
 <!-- nota:end glossary -->
-";
-        let rendered = splice_marked(existing.as_deref(), "glossary", &inner, default_doc);
+"
+        );
+        let rendered = splice_marked(existing.as_deref(), "glossary", &inner, &default_doc);
+        let rendered = stamp_generated_by(rendered, generator);
         write_if_changed(&glossary_path, &rendered, &mut report)?;
     }
 
@@ -1281,15 +1348,14 @@ generated:
             }
         }
         let existing = fs::read_to_string(&daily_path).ok();
+        let generated = generated_block(generator);
         let default_doc = format!(
             "\
 ---
 type: daily
 status: draft
 description: Activity log and wiki updates for {d}.
-generated:
-  by: nota/render
----
+{generated}---
 
 # {d}
 
@@ -1298,6 +1364,7 @@ generated:
 "
         );
         let rendered = splice_marked(existing.as_deref(), "daily", &inner, &default_doc);
+        let rendered = stamp_generated_by(rendered, generator);
         write_if_changed(&daily_path, &rendered, &mut report)?;
     }
 
@@ -1707,8 +1774,13 @@ mod tests {
             .unwrap();
 
         let entries = store.load().unwrap();
-        let first = render_vault(&vault, &entries).unwrap();
+        let first = render_vault(&vault, &entries, Some("omp/deepseek-v4.1-flash")).unwrap();
         assert!(!first.written.is_empty());
+        assert!(
+            fs::read_to_string(vault.join("daily/2026-12-29.md"))
+                .unwrap()
+                .contains("  by: omp/deepseek-v4.1-flash")
+        );
 
         // Append manual prose below the daily marker and confirm re-render preserves it.
         let daily_path = vault.join("daily/2026-12-29.md");
@@ -1716,7 +1788,7 @@ mod tests {
         daily.push_str("\n## Personal notes\n\nKeep this manual note intact.\n");
         fs::write(&daily_path, &daily).unwrap();
 
-        let second = render_vault(&vault, &entries).unwrap();
+        let second = render_vault(&vault, &entries, Some("omp/deepseek-v4.1-flash")).unwrap();
         assert!(second.written.is_empty());
         assert!(
             fs::read_to_string(&daily_path)
@@ -1759,7 +1831,7 @@ mod tests {
             .unwrap();
 
         let entries = store.load().unwrap();
-        render_vault(&vault, &entries).unwrap();
+        render_vault(&vault, &entries, None).unwrap();
 
         let daily = fs::read_to_string(vault.join("daily/2026-12-29.md")).unwrap();
         assert!(
@@ -1800,7 +1872,7 @@ mod tests {
             .unwrap();
 
         let entries = store.load().unwrap();
-        render_vault(&vault, &entries).unwrap();
+        render_vault(&vault, &entries, None).unwrap();
 
         let sub_index = fs::read_to_string(vault.join("concepts/index.md")).unwrap();
         assert!(

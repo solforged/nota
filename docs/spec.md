@@ -83,6 +83,7 @@ An `undo` event cancels the matching `(card_id, target_ts)` review event before 
 - Reserved `index.md`, subdirectory `index.md`, and `log.md` must not declare `type:`; root `index.md` must declare `okf_version: "0.3"`.
 - Internal links must be standard relative Markdown links pointing to existing files inside the vault; `[[wikilinks]]` and leading-`/` internal links are rejected.
 - Trust expiry (`updated_at` / `generated.at` newer than `verified_at`), `stale_after` dates before today, and deprecated pages without `superseded_by` are reported as warnings (or errors under `--strict`).
+- Rendered `daily/` and `entities/glossary.md` pages stamp `generated.by` with the active harness and model type (for example `omp/deepseek-v4.1-flash`), reusing the newest local session transcript when a render has no live session, such as the periodic timer.
 
 ## Harness contract
 

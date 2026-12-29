@@ -452,7 +452,8 @@ fn main() -> Result<()> {
         }
         Some(Command::Render) => {
             let entries = store.load()?;
-            let report = wiki::render_vault(&vault, &entries)?;
+            let generator = record::current_generator(&places);
+            let report = wiki::render_vault(&vault, &entries, generator.as_deref())?;
             format!(
                 "rendered {} updated, {} unchanged\n",
                 report.written.len(),

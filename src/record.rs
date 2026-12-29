@@ -2,12 +2,14 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::env;
 use std::fs;
 use std::iter;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
@@ -637,6 +639,110 @@ fn tool_call(call: &Value, arguments: &str) -> (Who, String) {
     let mut text = call["name"].as_str().unwrap_or_default().to_string();
     strings(&call[arguments], &mut text);
     (Who::Call, text)
+}
+
+/// The active harness and model type, such as `omp/deepseek-v4.1-flash`.
+/// Falls back to the newest local session transcript when the current process
+/// has no live session (for example the periodic `nota render` timer or
+/// `omp --no-session`).
+pub fn current_generator(places: &Places) -> Option<String> {
+    let session_file = env::var_os("PI_SESSION_FILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let active = if session_file.is_some()
+        || env::var_os("PI_SESSION_ID").is_some_and(|value| !value.is_empty())
+        || env::var_os("OMPCODE").is_some()
+    {
+        Some(Format::Omp)
+    } else if env::var_os("CLAUDECODE").is_some() {
+        Some(Format::Claude)
+    } else {
+        None
+    };
+
+    if let Some(harness) = active {
+        if let Some(model) = session_file.and_then(|path| session_model(&path, harness)) {
+            return Some(format!("{}/{}", harness.label(), model));
+        }
+        if let Some((_, model)) = newest_session_model(places, Some(harness)) {
+            return Some(format!("{}/{}", harness.label(), model));
+        }
+    }
+    let (harness, model) = newest_session_model(places, None)?;
+    Some(format!("{}/{}", harness.label(), model))
+}
+
+fn newest_session_model(places: &Places, only: Option<Format>) -> Option<(Format, String)> {
+    let mut sources: Vec<(SystemTime, Source)> = places
+        .sessions()
+        .into_iter()
+        .filter(|source| only.is_none_or(|format| source.format == format))
+        .filter_map(|source| {
+            let modified = fs::metadata(&source.path).ok()?.modified().ok()?;
+            Some((modified, source))
+        })
+        .collect();
+    sources.sort_by_key(|(modified, _)| Reverse(*modified));
+    for (_, source) in sources {
+        if let Some(model) = session_model(&source.path, source.format) {
+            return Some((source.format, model));
+        }
+    }
+    None
+}
+
+fn session_model(path: &Path, format: Format) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut changed = None;
+    let mut assistant = None;
+    for line in text.lines() {
+        match format {
+            Format::Omp => {
+                if line.contains("model_change") {
+                    if let Ok(value) = serde_json::from_str::<Value>(line)
+                        && value["type"] == "model_change"
+                        && let Some(model) = value["model"].as_str().and_then(model_type)
+                    {
+                        changed = Some(model);
+                    }
+                } else if changed.is_none()
+                    && line.contains("assistant")
+                    && let Ok(value) = serde_json::from_str::<Value>(line)
+                    && value["message"]["role"] == "assistant"
+                    && let Some(model) = value["message"]["model"].as_str().and_then(model_type)
+                {
+                    assistant = Some(model);
+                }
+            }
+            Format::Claude => {
+                if assistant.is_none()
+                    && line.contains("assistant")
+                    && let Ok(value) = serde_json::from_str::<Value>(line)
+                    && value["message"]["role"] == "assistant"
+                    && let Some(model) = value["message"]["model"].as_str().and_then(model_type)
+                {
+                    assistant = Some(model);
+                }
+            }
+            Format::Antigravity => {
+                if line.contains("PLANNER_RESPONSE")
+                    && let Ok(value) = serde_json::from_str::<Value>(line)
+                    && let Some(model) = value["model"].as_str().and_then(model_type)
+                {
+                    assistant = Some(model);
+                }
+            }
+            Format::Note => {}
+        }
+    }
+    changed.or(assistant)
+}
+
+fn model_type(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let model = raw.rsplit('/').next().unwrap_or(raw).trim();
+    (!model.is_empty()).then(|| model.to_string())
 }
 
 #[cfg(test)]
