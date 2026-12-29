@@ -70,7 +70,11 @@ class Home:
         self.reviews_dir = root / "wiki/data/reviews"
 
     def env(self, extra):
-        return {"HOME": str(self.root), "TZ": ZONE, "PATH": "/usr/bin:/bin", **extra}
+        env = {"HOME": str(self.root), "TZ": ZONE, "PATH": "/usr/bin:/bin"}
+        # A Nix build has no /usr/share/zoneinfo; the flake check says where to look instead.
+        if zoneinfo := os.environ.get("TZDIR"):
+            env["TZDIR"] = zoneinfo
+        return env | extra
 
     def run(self, *args, stdin=None, **env):
         done = subprocess.run(

@@ -69,6 +69,7 @@
           package = nota;
 
           conform = pkgs.runCommand "nota-conform" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+            export TZDIR=${pkgs.tzdata}/share/zoneinfo
             python3 ${./scripts/conform.py} ${nota}/bin/nota
             touch "$out"
           '';
