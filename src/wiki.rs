@@ -495,6 +495,27 @@ fn find_closing_paren(line: &str, start: usize) -> Option<usize> {
     let bytes = line.as_bytes();
     let mut depth = 1usize;
     let mut i = start;
+    while i < bytes.len() && bytes[i] == b' ' {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'<' {
+        let mut closed = false;
+        i += 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'>' => {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                _ => i += 1,
+            }
+        }
+        if !closed {
+            return None;
+        }
+    }
     while i < bytes.len() {
         match bytes[i] {
             b'\\' => i += 2,
@@ -515,12 +536,45 @@ fn find_closing_paren(line: &str, start: usize) -> Option<usize> {
     None
 }
 
-fn clean_link_target(raw: &str) -> Option<&str> {
+fn angle_destination(rest: &str) -> Option<&str> {
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'>' => return Some(&rest[..i]),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn unescape_destination(target: &str) -> String {
+    let mut out = String::with_capacity(target.len());
+    let mut chars = target.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek().copied() {
+                Some(next) if next.is_ascii_punctuation() => {
+                    chars.next();
+                    out.push(next);
+                }
+                _ => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn clean_link_target(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    let path_part = if let Some(inner) = trimmed.strip_prefix('<') {
-        inner.split_once('>').map(|(p, _)| p).unwrap_or(inner)
+    let path_part = if let Some(rest) = trimmed.strip_prefix('<') {
+        unescape_destination(angle_destination(rest).unwrap_or(rest))
     } else {
-        trimmed.split_whitespace().next().unwrap_or("")
+        let first = trimmed.split_whitespace().next().unwrap_or("");
+        unescape_destination(first)
     };
     if path_part.is_empty()
         || path_part.starts_with('#')
@@ -533,7 +587,7 @@ fn clean_link_target(raw: &str) -> Option<&str> {
         return None;
     }
     let without_anchor = path_part.split('#').next().unwrap_or("");
-    (!without_anchor.is_empty()).then_some(without_anchor)
+    (!without_anchor.is_empty()).then(|| without_anchor.to_string())
 }
 
 fn normalize_relative(base: &Path, target: &str) -> Option<PathBuf> {
@@ -865,7 +919,7 @@ fn check_links_in_body(
                     });
                     continue;
                 }
-                match normalize_relative(parent_rel, path_part) {
+                match normalize_relative(parent_rel, &path_part) {
                     None => {
                         report.issues.push(Issue {
                             path: rel_str.to_string(),
@@ -976,14 +1030,35 @@ fn code_span(text: &str) -> String {
     format!("{fence}{pad}{text}{pad}{fence}")
 }
 
+/// Formats a link destination for CommonMark: paths with whitespace,
+/// parentheses, angle brackets, or backslashes use the `<...>` form with
+/// escapes so they cannot terminate or alter the surrounding link.
+fn link_destination(target: &str) -> String {
+    let needs_angle =
+        target.contains(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>' | '\\'));
+    if !needs_angle {
+        return target.to_string();
+    }
+    let mut out = String::with_capacity(target.len() + 4);
+    out.push('<');
+    for ch in target.chars() {
+        if matches!(ch, '\\' | '<' | '>') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('>');
+    out
+}
+
 fn format_see(vault: &Path, from_dir: &Path, see: &str) -> String {
     if see.starts_with("http://") || see.starts_with("https://") {
-        return format!("[source]({see})");
+        return format!("[source]({})", link_destination(see));
     }
     if !see.starts_with('/') && !see.starts_with('~') {
         let candidate = vault.join(see);
         if candidate.exists() {
-            let rel = relative_path(from_dir, Path::new(see));
+            let rel = link_destination(&relative_path(from_dir, Path::new(see)));
             return format!("[{}]({rel})", escape_inline(see));
         }
     }
@@ -1188,7 +1263,7 @@ generated:
             let mut sorted = day_pages.to_vec();
             sorted.sort_by(|a, b| a.rel.cmp(&b.rel));
             for page in sorted {
-                let link = relative_path(Path::new("daily"), &page.rel);
+                let link = link_destination(&relative_path(Path::new("daily"), &page.rel));
                 let status = page
                     .status
                     .map(|s| format!(" (`{}`)", s.label()))
@@ -1243,7 +1318,7 @@ generated:
         if !active.is_empty() || !deprecated.is_empty() {
             let mut inner = String::new();
             for page in &active {
-                let link = relative_path(Path::new(dir), &page.rel);
+                let link = link_destination(&relative_path(Path::new(dir), &page.rel));
                 let draft = if page.status == Some(DocStatus::Draft) {
                     " (`draft`)"
                 } else {
@@ -1263,7 +1338,7 @@ generated:
             if !deprecated.is_empty() {
                 inner.push_str("\n## Deprecated\n\n");
                 for page in &deprecated {
-                    let link = relative_path(Path::new(dir), &page.rel);
+                    let link = link_destination(&relative_path(Path::new(dir), &page.rel));
                     let _ = writeln!(inner, "- [{}]({link})", escape_inline(&page.title));
                 }
             }
@@ -1305,7 +1380,7 @@ title: {heading}
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            let link = relative_path(Path::new("daily"), rel);
+            let link = link_destination(&relative_path(Path::new("daily"), rel));
             let _ = writeln!(inner, "- [{stem}]({link})");
         }
         let daily_index = vault.join("daily/index.md");
@@ -1355,7 +1430,7 @@ title: Daily logs
             pages.len()
         );
         for page in pages {
-            let link = page.rel.display();
+            let link = link_destination(&page.rel.to_string_lossy());
             let draft = if page.status == Some(DocStatus::Draft) {
                 " (`draft`)"
             } else {
@@ -1387,7 +1462,8 @@ title: Daily logs
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            let _ = writeln!(root_inner, "- [{stem}]({})", rel.display());
+            let link = link_destination(&rel.to_string_lossy());
+            let _ = writeln!(root_inner, "- [{stem}]({link})");
         }
     }
 
@@ -1694,6 +1770,53 @@ mod tests {
         );
         let glossary = fs::read_to_string(vault.join("entities/glossary.md")).unwrap();
         assert!(glossary.contains(r"Handles \<uid\> paths."), "{glossary}");
+        let check = check_vault(&vault, "2026-12-29".parse().unwrap()).unwrap();
+        assert_eq!(check.error_count(), 0, "{:?}", check.issues);
+    }
+
+    #[test]
+    fn render_escapes_link_destinations_for_unusual_filenames() {
+        let vault = temp_vault("links");
+        let path = vault.join("concepts/Note (draft) >.md");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "---\ntype: concept\nstatus: draft\ndescription: Plain.\nupdated_at: 2026-12-29T12:00:00Z\n---\n\n# Note\n",
+        )
+        .unwrap();
+        let store = Store::new(vault.join("data"), "hyperion".into());
+        store
+            .append(
+                "l-5678".into(),
+                By::You,
+                Body::Log(Log {
+                    what: "Linked page".into(),
+                    tags: vec![],
+                    see: Some("https://example.com/a_(b)".into()),
+                    from: None,
+                    day: Some("2026-12-29".parse().unwrap()),
+                }),
+            )
+            .unwrap();
+
+        let entries = store.load().unwrap();
+        render_vault(&vault, &entries).unwrap();
+
+        let sub_index = fs::read_to_string(vault.join("concepts/index.md")).unwrap();
+        assert!(
+            sub_index.contains("- [Note](<Note (draft) \\>.md>) (`draft`) — Plain."),
+            "{sub_index}"
+        );
+        let root_index = fs::read_to_string(vault.join("index.md")).unwrap();
+        assert!(
+            root_index.contains("- [Note](<concepts/Note (draft) \\>.md>) (`draft`) — Plain."),
+            "{root_index}"
+        );
+        let daily = fs::read_to_string(vault.join("daily/2026-12-29.md")).unwrap();
+        assert!(
+            daily.contains("[source](<https://example.com/a_(b)>)"),
+            "{daily}"
+        );
         let check = check_vault(&vault, "2026-12-29".parse().unwrap()).unwrap();
         assert_eq!(check.error_count(), 0, "{:?}", check.issues);
     }
