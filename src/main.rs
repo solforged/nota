@@ -25,13 +25,15 @@ use fsrs::{
 };
 use record::{FIND_HEADER, Places, short_id};
 use store::{
-    Body, By, CARD_MAX, Card, DECK_MAX, Entries, Entry, LINE_MAX, Log, Name, QUOTE_MAX, Save,
+    Body, By, CARD_MAX, Card, DECK_MAX, Entries, Entry, Fact, LINE_MAX, Log, Name, QUOTE_MAX, Save,
     State, Store, TAG_MAX, multiline, one_line,
 };
 use wiki::{Severity, WakeMode};
 
 const HITS: usize = 10;
 const COMPILER_STALE_HOURS: i64 = 48;
+/// Bytes of learned facts shown at session start.
+const FACTS_MAX: usize = 3_500;
 
 /// Names, saved items, FSRS cards, activity logs, and OKF v0.3 wiki tooling.
 /// Alone, it lists what is waiting.
@@ -48,6 +50,8 @@ enum Command {
     Name(NameArgs),
     /// Append a high-signal milestone to the activity log, or list recent log entries
     Log(LogArgs),
+    /// List what agents learned about you, add a fact, or correct or retire one by its ID
+    Fact(FactArgs),
     /// Save something for later, or change a saved item by its ID
     Save(SaveArgs),
     /// Manage FSRS flash cards
@@ -60,7 +64,7 @@ enum Command {
     Render,
     /// Validate OKF v0.3 frontmatter, strict relative links, trust expiry, and staleness
     Check(CheckArgs),
-    /// Search past sessions, Markdown notes, logs, saved items, cards, and names
+    /// Search past sessions, Markdown notes, logs, facts, saved items, cards, and names
     Find {
         /// Words to look for; a match has all of them, in any order
         #[arg(required = true)]
@@ -68,7 +72,7 @@ enum Command {
     },
     /// Show a search result, saved item, log entry, card, or name in full
     Open {
-        /// A pointer from `nota find`, a saved item's ID, a log ID, a card's ID, or a name
+        /// A pointer from `nota find`, the ID of a saved item, log entry, fact, or card, or a name
         what: String,
         /// Messages to show before and after
         #[arg(short = 'C', long, default_value_t = 0)]
@@ -102,6 +106,8 @@ enum Command {
 enum Harness {
     Claude,
     Agy,
+    /// Plain text, plus learned facts that are still waiting for review
+    Hermes,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -128,6 +134,7 @@ impl Harness {
                 "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}
             }),
             Harness::Agy => json!({"injectSteps": [{"systemMessage": {"systemMessage": text}}]}),
+            Harness::Hermes => return text.to_string(),
         }
         .to_string()
     }
@@ -167,6 +174,24 @@ struct LogArgs {
     /// Maximum entries to show when listing
     #[arg(long, default_value_t = 20)]
     limit: usize,
+}
+
+#[derive(Args)]
+struct FactArgs {
+    /// The fact, in one sentence of at most 200 bytes, or the ID of one to change (omit to list)
+    what: Option<String>,
+    /// Correct the fact with this ID
+    #[arg(long, requires = "what")]
+    is: Option<String>,
+    /// Retire the fact with this ID
+    #[arg(long, requires = "what", conflicts_with = "is")]
+    gone: bool,
+    /// Where it came up: a file, URL, or pointer; a session fills this in itself
+    #[arg(long, requires = "what")]
+    from: Option<String>,
+    /// Include retired facts when listing
+    #[arg(long, conflicts_with = "what")]
+    all: bool,
 }
 
 #[derive(Args)]
@@ -366,6 +391,19 @@ struct Session {
 }
 
 fn session() -> Option<Session> {
+    omp_session().or_else(|| {
+        // Hermes keeps no transcript file to point into, so its ID has to do.
+        let id = env::var("HERMES_SESSION_ID")
+            .ok()
+            .filter(|id| !id.is_empty())?;
+        Some(Session {
+            pointer: id.clone(),
+            id,
+        })
+    })
+}
+
+fn omp_session() -> Option<Session> {
     let id = env::var("PI_SESSION_ID").ok()?;
     let lines = std::fs::read(env::var("PI_SESSION_FILE").ok()?)
         .ok()?
@@ -377,7 +415,7 @@ fn session() -> Option<Session> {
 }
 
 fn by() -> By {
-    let is_agent = ["PI_SESSION_ID", "CLAUDECODE", "AGENT"]
+    let is_agent = ["PI_SESSION_ID", "CLAUDECODE", "AGENT", "HERMES_SESSION_ID"]
         .iter()
         .any(|key| env::var_os(key).is_some());
     if is_agent { By::Agent } else { By::You }
@@ -430,6 +468,7 @@ fn main() -> Result<()> {
         None => overview(&store)?,
         Some(Command::Name(args)) => name(&store, args)?,
         Some(Command::Log(args)) => log_cmd(&store, args)?,
+        Some(Command::Fact(args)) => fact(&store, args)?,
         Some(Command::Save(args)) => save(&store, args)?,
         Some(Command::Card(cmd)) => card(&store, cmd)?,
         Some(Command::Review(args)) => review(&store, args)?,
@@ -469,7 +508,12 @@ fn main() -> Result<()> {
             mode,
         }) => {
             let cwd = env::current_dir().unwrap_or_else(|_| home.clone());
-            let rules = rules(&store.load()?, &vault, subagent, mode.into(), &cwd);
+            let entries = store.load()?;
+            let mut rules = rules(&entries, &vault, subagent, mode.into(), &cwd);
+            // Other agents get a fact only once it has been reviewed into user.md.
+            if matches!(harness, Some(Harness::Hermes)) && !subagent {
+                rules.push_str(&learned_facts(&entries));
+            }
             match harness {
                 Some(harness) => harness.wrap(&rules),
                 None => rules,
@@ -657,9 +701,15 @@ fn overview(store: &Store) -> Result<String> {
     } else {
         String::new()
     };
+    let facts = entries.active_facts().count();
+    let fact_suffix = if facts > 0 {
+        format!(", {facts} facts to review")
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "{} waiting, {} saved in all, {} names, {} due / {} cards{log_suffix}",
+        "{} waiting, {} saved in all, {} names, {} due / {} cards{log_suffix}{fact_suffix}",
         waiting.len(),
         entries.saves().count(),
         entries.names().count(),
@@ -692,6 +742,34 @@ fn rules(entries: &Entries, vault: &Path, subagent: bool, mode: WakeMode, cwd: &
         out.push_str(MAIN_AGENT_RULES);
         let orientation = wiki::wake_context(vault, mode, cwd);
         out.push_str(&orientation);
+    }
+    out
+}
+
+/// What agents learned about the user and nobody has reviewed yet, newest first.
+fn learned_facts(entries: &Entries) -> String {
+    let mut out = String::from(
+        "\n## Learned facts\n\n\
+         Noted from earlier chats and not yet reviewed, so trust the user over these. \
+         Asked to remember something about the user: `nota fact \"<one sentence>\"`. \
+         To correct one: `nota fact <id> --is \"<new wording>\"`. \
+         To forget one: `nota fact <id> --gone`.\n\n",
+    );
+    let mut facts: Vec<_> = entries.active_facts().collect();
+    facts.reverse();
+    let mut room = FACTS_MAX;
+    for (shown, (entry, fact)) in facts.iter().enumerate() {
+        let line = format!("- `{}` {}\n", entry.id, fact.what);
+        if line.len() > room {
+            let _ = writeln!(
+                out,
+                "\n{} older facts aren't shown; `nota fact` lists all of them.",
+                facts.len() - shown
+            );
+            break;
+        }
+        room -= line.len();
+        out.push_str(&line);
     }
     out
 }
@@ -849,6 +927,71 @@ fn log_cmd(store: &Store, args: LogArgs) -> Result<String> {
         }),
     )?;
     Ok(format!("{id} logged\n"))
+}
+
+fn fact(store: &Store, args: FactArgs) -> Result<String> {
+    let entries = store.load()?;
+    let Some(what) = args.what else {
+        let mut facts: Vec<_> = entries
+            .facts()
+            .filter(|(_, fact)| args.all || !fact.gone)
+            .collect();
+        facts.reverse();
+        let mut out = String::new();
+        for (entry, fact) in facts {
+            let retired = if fact.gone { "  (retired)" } else { "" };
+            let _ = writeln!(
+                out,
+                "{}  {}  {}  {}{retired}",
+                entry.id,
+                day(entry.ts),
+                entry.host,
+                fact.what
+            );
+        }
+        return Ok(out);
+    };
+
+    if is_prefixed_id("f-", &what) {
+        let (entry, fact) = entries
+            .fact(&what)
+            .with_context(|| format!("no fact {what}"))?;
+        let mut fact = fact.clone();
+        let done = if let Some(is) = args.is {
+            fact.what = one_line("the fact", &is, LINE_MAX)?;
+            fact.gone = false;
+            "corrected"
+        } else if args.gone {
+            fact.gone = true;
+            "retired"
+        } else {
+            bail!("say how to change {what}: --is \"…\" or --gone");
+        };
+        fact.from = args.from.or(fact.from);
+        store.append(entry.id.clone(), by(), Body::Fact(fact))?;
+        return Ok(format!("{what} {done}\n"));
+    }
+    if args.is.is_some() || args.gone {
+        bail!("{what} is not a fact's ID; `nota fact` lists them");
+    }
+
+    let what = one_line("the fact", &what, LINE_MAX)?;
+    // Agents learn the same thing in more than one chat.
+    if let Some((entry, _)) = entries
+        .active_facts()
+        .find(|(_, fact)| fact.what.eq_ignore_ascii_case(&what))
+    {
+        return Ok(format!("{} already known\n", entry.id));
+    }
+    let id = new_id("f-", |id| entries.fact(id).is_some());
+    let from = args.from.or_else(|| session().map(|s| s.pointer));
+    let fact = Fact {
+        what,
+        from,
+        gone: false,
+    };
+    store.append(id.clone(), by(), Body::Fact(fact))?;
+    Ok(format!("{id} noted\n"))
 }
 
 fn is_prefixed_id(prefix: &str, text: &str) -> bool {
@@ -1407,6 +1550,21 @@ fn show_log(entry: &Entry, log: &Log) -> String {
     out
 }
 
+fn show_fact(entry: &Entry, fact: &Fact) -> String {
+    let state = if fact.gone { "retired" } else { "unreviewed" };
+    let mut out = format!(
+        "{}  {}  {}  {state} fact\n{}\n",
+        entry.id,
+        day(entry.ts),
+        entry.host,
+        fact.what
+    );
+    if let Some(from) = &fact.from {
+        let _ = writeln!(out, "from: {from}");
+    }
+    out
+}
+
 fn show_card(entry: &Entry, card: &Card, stage: CardStage, now: Timestamp) -> String {
     let status = if card.suspended {
         "suspended".into()
@@ -1484,6 +1642,17 @@ fn find(store: &Store, places: &Places, words: &[String]) -> Result<String> {
             let _ = writeln!(out, "{}  {d}  log: {}", entry.id, log.what);
         }
     }
+    for (entry, fact) in entries.active_facts() {
+        if has_all(&fact.what) {
+            let _ = writeln!(
+                out,
+                "{}  {}  unreviewed fact: {}",
+                entry.id,
+                day(entry.ts),
+                fact.what
+            );
+        }
+    }
     for (entry, save) in entries.saves() {
         if has_all(&format!(
             "{} {} {}",
@@ -1533,6 +1702,9 @@ fn open(store: &Store, places: &Places, what: &str, context: usize) -> Result<St
     if let Some((entry, log)) = entries.log(what) {
         return Ok(show_log(entry, log));
     }
+    if let Some((entry, fact)) = entries.fact(what) {
+        return Ok(show_fact(entry, fact));
+    }
     if let Some((entry, card)) = entries.card(what) {
         let reviews = store.load_reviews()?;
         let stages = replay_events(&reviews, &FsrsConfig::default());
@@ -1551,7 +1723,7 @@ fn open(store: &Store, places: &Places, what: &str, context: usize) -> Result<St
         Some((id, line.parse::<usize>().ok()?, turn))
     });
     let Some((id, line, turn)) = pointer else {
-        bail!("{what} is not a pointer, a saved item, a log entry, a card, or a name");
+        bail!("{what} is not a pointer, a saved item, a log entry, a fact, a card, or a name");
     };
     if id.contains('/') {
         bail!("{id} is a file; read it directly, at line {line}");

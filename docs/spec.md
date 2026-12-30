@@ -4,7 +4,7 @@ Memory for one person and the agents they work with, stored in one Obsidian-Sync
 
 It combines three layers in one binary:
 
-1. **Append-only structured logs (OptMem pattern):** local names (`nota name`), high-signal milestones (`nota log`), explicit saved items (`nota save`), and FSRS-4.5 flash cards (`nota card`, `nota review`).
+1. **Append-only structured logs (OptMem pattern):** local names (`nota name`), high-signal milestones (`nota log`), facts learned about the user (`nota fact`), explicit saved items (`nota save`), and FSRS-4.5 flash cards (`nota card`, `nota review`).
 2. **Cross-host scrubbed digests & deterministic daily views:** periodic `nota digest` extracts compact user/assistant conversational text across `omp`, Claude Code, and Antigravity; `nota render` deterministically builds `daily/YYYY-MM-DD.md`, `entities/glossary.md`, and `index.md` maps.
 3. **Compounding OKF v0.3 LLM wiki:** structured Markdown pages (`projects/`, `concepts/`, `entities/`, `investigations/`, `interests/`, `user.md`, `now.md`, `log.md`) validated by `nota check`, drafted by a single-host compiler (`amarna`), and curated via `/tend`.
 
@@ -23,7 +23,7 @@ It combines three layers in one binary:
   investigations/                   type: investigation (+ rendered index.md)
   interests/                        type: interest (+ rendered index.md)
   data/
-    log/<host>-YYYY-MM.jsonl        names, milestones, saved items, and card definitions
+    log/<host>-YYYY-MM.jsonl        names, milestones, facts, saved items, and card definitions
     reviews/<host>-YYYY-MM.jsonl    FSRS-4.5 review and undo events
     digest/<host>-YYYY-MM.jsonl     scrubbed conversational session digests
     state/compiler-status.json      single-writer compiler watermarks and health status
@@ -39,20 +39,20 @@ Each line is one complete JSON entry. An edit appends a new line with the same `
 
 | Field | Kind | Meaning |
 | --- | --- | --- |
-| `id` | all | Canonical name, `l-xxxx` log ID, `s-xxxx` save ID, or `c-xxxx` card ID |
+| `id` | all | Canonical name, `l-xxxx` log ID, `f-xxxx` fact ID, `s-xxxx` save ID, or `c-xxxx` card ID |
 | `ts` | all | UTC timestamp, RFC 3339 |
 | `host` | all | Short hostname that wrote the line |
 | `by` | all | `you` or `agent` |
-| `kind` | all | `name`, `log`, `save`, or `card` |
+| `kind` | all | `name`, `log`, `fact`, `save`, or `card` |
 | `is` | `name` | One-line definition (max 200 bytes) |
 | `also` | `name` | Alternate spellings (optional) |
 | `see` | `name`, `log` | Path, wiki relative path, or URL (optional) |
-| `gone` | `name` | `true` hides the name everywhere (optional) |
-| `what` | `log`, `save` | One-line description (max 200 bytes) |
+| `gone` | `name`, `fact` | `true` hides the name everywhere or retires the fact (optional) |
+| `what` | `log`, `fact`, `save` | One-line description (max 200 bytes) |
 | `tags` | `log` | Topic tags (each max 64 bytes, optional) |
 | `day` | `log` | Explicit local `YYYY-MM-DD` date override (optional) |
 | `why` | `save` | Reason in your words (max 500 bytes, optional) |
-| `from` | `log`, `save`, `card` | Pointer, file, URL, or save ID (auto-filled from session when present) |
+| `from` | `log`, `fact`, `save`, `card` | Pointer, file, URL, save ID, or Hermes session ID (auto-filled from session when present) |
 | `quote` | `save` | Excerpt up to 500 bytes in case the source disappears (optional) |
 | `state` | `save` | `"open"`, `{"later":{"until":"YYYY-MM-DD"}}`, `"done"`, or `"dropped"` |
 | `prompt` | `card` | Front of the card (max 2000 bytes, newlines allowed) |
@@ -60,6 +60,8 @@ Each line is one complete JSON entry. An edit appends a new line with the same `
 | `deck` | `card` | Optional grouping label (max 64 bytes) |
 | `notes` | `card` | Optional extra explanation shown after reveal (max 2000 bytes) |
 | `suspended` | `card` | `true` excludes the card from reviews without losing review history |
+
+A fact is something an agent learned about the user and nobody has reviewed. Accepting it means writing it into `user.md` and retiring the entry, so it lives in one place. Adding a fact that is already active changes nothing. Builds without the `fact` kind skip those lines with a warning, so update every host before writing the first one.
 
 ### Review log (`data/reviews/<host>-YYYY-MM.jsonl`)
 
@@ -92,5 +94,6 @@ An `undo` event cancels the matching `(card_id, target_ts)` review event before 
   - **Thin mode** (inside a git repo outside `~/wiki`): sorted active names, command instructions, `user.md` `## Snapshot`, `now.md`, and root `index.md`.
   - **Rich mode** (outside a git repo, or inside `~/wiki`): thin mode plus the 2 most recent `daily/` logs.
   - **Subagents (`--subagent`):** read-only lookup/search instructions and sorted active names only.
+  - **Hermes (`--harness hermes`):** plain text, plus up to 3,500 bytes of unreviewed facts, newest first. Other harnesses get a fact only once it is in `user.md`, though `nota find` shows it as unreviewed.
 - **Human (`nota reminder`):** shown quietly at the start of a new interactive session outside the agent's context (rotating waiting save, due FSRS cards, compiler failures or >48h staleness from `data/state/compiler-status.json`, and pending `draft`/stale/changed-since-verified wiki pages). Costs zero tokens.
 - **Escape hatch:** `NOTA_DISABLE=1` or `MEMO_DISABLE=1` silences harness hooks and refuses interactive commands.

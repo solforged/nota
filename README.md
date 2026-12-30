@@ -1,6 +1,6 @@
 # Nota
 
-Personal memory and OKF v0.3 LLM-wiki tooling for one person and the agents they work with: conflict-free append logs (`name`, `log`, `save`, `card`), FSRS-4.5 flash cards, live transcript search, scrubbed cross-host session digests, deterministic Markdown rendering (`daily/`, `entities/glossary.md`, `index.md`), and structural OKF v0.3 validation.
+Personal memory and OKF v0.3 LLM-wiki tooling for one person and the agents they work with: conflict-free append logs (`name`, `log`, `fact`, `save`, `card`), FSRS-4.5 flash cards, live transcript search, scrubbed cross-host session digests, deterministic Markdown rendering (`daily/`, `entities/glossary.md`, `index.md`), and structural OKF v0.3 validation.
 
 Everything lives in one Obsidian-Sync-backed folder (`~/wiki`, overrideable with `NOTA_DIR` or `MEMORY_DIR`) with zero database and zero external runtime dependencies.
 
@@ -15,6 +15,10 @@ nota name aster --gone                            # hide a name
 
 nota log "Unified fleet on nix-config" --tag nix  # record a high-signal milestone
 nota log [--date 2026-12-29] [--limit 20]         # list recent milestones
+
+nota fact                                         # facts agents learned about you, to review
+nota fact "Prefers short replies on mobile"       # add one
+nota fact f-3k9p --is "Prefers short replies"     # correct it, or retire it with --gone
 
 nota save "obshchina" --why "Zasulich drafts"     # save something for later
 nota save s-c24w --done                           # or --drop, --open, --later 2027-01-04
@@ -32,10 +36,10 @@ nota render                                       # render daily/, entities/glos
 nota check [--strict]                             # validate OKF v0.3 frontmatter, links, and trust
 
 nota find porson license                          # search sessions, synced digests, notes, and entries
-nota open 01a29b86-1160:216 -C 2                  # open a pointer, save, log, card, or name
+nota open 01a29b86-1160:216 -C 2                  # open a pointer, save, log, fact, card, or name
 ```
 
-Harnesses call hidden `nota rules [--mode auto|thin|rich] [--subagent] [--harness claude|agy]` and `nota reminder`. The single-host background compiler calls hidden `nota compile-pack` and `nota compile-finish`. Set `NOTA_DISABLE=1` (or `MEMO_DISABLE=1`) to disable `nota` in a session.
+Harnesses call hidden `nota rules [--mode auto|thin|rich] [--subagent] [--harness claude|agy|hermes]` and `nota reminder`. The single-host background compiler calls hidden `nota compile-pack` and `nota compile-finish`. Set `NOTA_DISABLE=1` (or `MEMO_DISABLE=1`) to disable `nota` in a session.
 
 ## Development
 

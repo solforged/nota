@@ -27,6 +27,7 @@ HOST = socket.gethostname().split(".")[0]
 SAVE_ID = "s-[2-9a-hjkmnp-tv-z]{4}"
 LOG_ID = "l-[2-9a-hjkmnp-tv-z]{4}"
 CARD_ID = "c-[2-9a-hjkmnp-tv-z]{4}"
+FACT_ID = "f-[2-9a-hjkmnp-tv-z]{4}"
 SESSION = "01a29b86-1160-77ad-af85-42108798920e"
 SHORT = "01a29b86-1160"
 
@@ -513,7 +514,7 @@ def open_handles_pointers_context_and_errors(home):
     home.refuses("no session ffff here", "open", "ffff:1")
     home.refuses("/x/a.md is a file; read it directly, at line 3", "open", "/x/a.md:3")
     home.refuses(
-        "zebra is not a pointer, a saved item, a log entry, a card, or a name",
+        "zebra is not a pointer, a saved item, a log entry, a fact, a card, or a name",
         "open",
         "zebra",
     )
@@ -557,6 +558,66 @@ def digests_of_sessions_kept_elsewhere_are_searched_and_opened(home):
     home.refuses("01a2aaaa-0001:3 has 3 turns", "open", "01a2aaaa-0001:3.0")
     home.refuses("no digest of session 01a2aaaa-0001 at line 1", "open", "01a2aaaa-0001:1.1")
     home.refuses("no digest of session 01a2aaaa-0001 at line 0", "open", "01a2aaaa-0001:0.1")
+
+
+# Facts
+
+
+@case
+def facts_are_noted_once_corrected_retired_and_searched(home):
+    out = home.prints("fact", "Prefers short  replies", HERMES_SESSION_ID="local-d73ddd47")
+    equal(bool(re.fullmatch(f"{FACT_ID} noted\n", out)), True)
+    fact = out.split()[0]
+    equal(
+        home.logged(),
+        [entry(fact, "fact", by="agent", what="Prefers short replies", **{"from": "local-d73ddd47"})],
+    )
+    equal(home.prints("fact", "prefers short replies"), f"{fact} already known\n")
+    equal(len(home.logged()), 1)
+
+    equal(home.prints("fact", fact, "--is", "Prefers short replies on mobile"), f"{fact} corrected\n")
+    equal(home.prints("fact"), f"{fact}  {today()}  {HOST}  Prefers short replies on mobile\n")
+    includes(home.prints("find", "mobile"), f"{fact}  {today()}  unreviewed fact: Prefers short replies on mobile\n")
+    includes(home.prints(), "0 cards, 1 facts to review\n")
+
+    equal(home.prints("fact", fact, "--gone"), f"{fact} retired\n")
+    equal(home.prints("fact"), "")
+    includes(home.prints("fact", "--all"), "Prefers short replies on mobile  (retired)\n")
+    equal("mobile" in home.prints("find", "mobile"), False)
+    includes(home.prints("open", fact), "retired fact\nPrefers short replies on mobile\nfrom: local-d73ddd47\n")
+    # A retired fact can be learned again, as a new one.
+    includes(home.prints("fact", "Prefers short replies on mobile"), " noted\n")
+
+    home.refuses("say how to change", "fact", fact)
+    home.refuses("no fact f-zzzz", "fact", "f-zzzz", "--gone")
+    home.refuses("is not a fact's ID", "fact", "Reads Greek", "--gone")
+    home.refuses("the limit is 200", "fact", "x" * 201)
+    home.refuses("the fact is empty", "fact", " ")
+    home.misused("fact", "--gone")
+
+
+@case
+def only_hermes_is_told_unreviewed_facts_and_the_newest_come_first(home):
+    home.log(
+        *(
+            {
+                "id": f"f-{n:04}",
+                "ts": f"2026-12-22T05:{n:02}:00Z",
+                "host": "h",
+                "by": "agent",
+                "kind": "fact",
+                "what": f"fact {n:02} " + "x" * 180,
+            }
+            for n in range(30)
+        )
+    )
+    hermes = home.prints("rules", "--harness", "hermes")
+    shown = re.findall(r"^- `f-\d{4}` fact (\d\d)", hermes, re.M)
+    equal(shown, [f"{n:02}" for n in range(29, 29 - len(shown), -1)])
+    equal(0 < len(shown) < 30, True)
+    includes(hermes, f"\n{30 - len(shown)} older facts aren't shown; `nota fact` lists all of them.\n")
+    for others in ([], ["--harness", "claude"], ["--harness", "hermes", "--subagent"]):
+        equal("fact 29" in home.prints("rules", *others), False)
 
 
 # Activity log, rendering, OKF check, digest, compile plumbing, and thin/rich wake

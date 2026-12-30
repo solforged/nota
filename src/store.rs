@@ -41,6 +41,7 @@ enum KindKey {
     Save,
     Card,
     Log,
+    Fact,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -50,6 +51,7 @@ pub enum Body {
     Save(Save),
     Card(Card),
     Log(Log),
+    Fact(Fact),
 }
 
 impl Body {
@@ -59,6 +61,7 @@ impl Body {
             Body::Save(_) => KindKey::Save,
             Body::Card(_) => KindKey::Card,
             Body::Log(_) => KindKey::Log,
+            Body::Fact(_) => KindKey::Fact,
         }
     }
 }
@@ -130,6 +133,16 @@ pub struct Log {
     pub from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub day: Option<Date>,
+}
+
+/// Something an agent learned about the user, active until it is reviewed into `user.md` or retired.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fact {
+    pub what: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gone: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +280,17 @@ impl Entries {
         })
     }
 
+    pub fn facts(&self) -> impl Iterator<Item = (&Entry, &Fact)> {
+        self.0.iter().filter_map(|e| match &e.body {
+            Body::Fact(fact) => Some((e, fact)),
+            _ => None,
+        })
+    }
+
+    pub fn active_facts(&self) -> impl Iterator<Item = (&Entry, &Fact)> {
+        self.facts().filter(|(_, fact)| !fact.gone)
+    }
+
     pub fn active_cards(&self) -> impl Iterator<Item = (&Entry, &Card)> {
         self.cards().filter(|(_, card)| !card.suspended)
     }
@@ -297,6 +321,10 @@ impl Entries {
 
     pub fn log(&self, id: &str) -> Option<(&Entry, &Log)> {
         self.logs().find(|(e, _)| e.id == id)
+    }
+
+    pub fn fact(&self, id: &str) -> Option<(&Entry, &Fact)> {
+        self.facts().find(|(e, _)| e.id == id)
     }
 }
 
