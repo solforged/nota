@@ -19,7 +19,8 @@ use crate::store::{
 use crate::wiki;
 
 const TURN_MAX_BYTES: usize = 2_000;
-const SESSION_MAX_TURNS: usize = 80;
+/// Turns in one digest; a longer chat is split.
+const DIGEST_MAX_TURNS: usize = 80;
 pub const DIGEST_RETENTION_DAYS: i64 = 30;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -128,6 +129,24 @@ fn digest_turn(who: Who, text: &str) -> Option<DigestTurn> {
     })
 }
 
+/// Splits a chat's new turns into digests, each with the last line it covers. The compiler
+/// marks its progress by line and may stop between two digests, so one line's turns stay together.
+fn split_turns(
+    turns: impl IntoIterator<Item = (usize, DigestTurn)>,
+) -> Vec<(usize, Vec<DigestTurn>)> {
+    let mut parts: Vec<(usize, Vec<DigestTurn>)> = Vec::new();
+    for (line, turn) in turns {
+        match parts.last_mut() {
+            Some((last, part)) if part.len() < DIGEST_MAX_TURNS || *last == line => {
+                *last = line;
+                part.push(turn);
+            }
+            _ => parts.push((line, vec![turn])),
+        }
+    }
+    parts
+}
+
 /// Part of a chat, sent by a harness that keeps no transcript file nota can read.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -159,9 +178,9 @@ pub fn digest_chunk(store: &Store, json: &str, now: Timestamp) -> Result<usize> 
     if chunk.session_id.trim().is_empty() || chunk.harness.trim().is_empty() {
         bail!("a chat needs a session_id and a harness");
     }
-    if chunk.turns.len() > SESSION_MAX_TURNS {
+    if chunk.turns.len() > DIGEST_MAX_TURNS {
         bail!(
-            "{} turns at once; send at most {SESSION_MAX_TURNS}",
+            "{} turns at once; send at most {DIGEST_MAX_TURNS}",
             chunk.turns.len()
         );
     }
@@ -243,32 +262,23 @@ pub fn extract_digests(
             continue;
         }
 
-        let mut turns = Vec::new();
-        for (who, raw_text) in extracted.turns {
-            if !matches!(who, Who::You | Who::Agent) {
-                continue;
-            }
-            let Some(turn) = digest_turn(who, &raw_text) else {
-                continue;
-            };
-            turns.push(turn);
-            if turns.len() >= SESSION_MAX_TURNS {
-                break;
-            }
-        }
-
-        if !turns.is_empty() {
+        let turns = extracted
+            .turns
+            .iter()
+            .filter_map(|(line, who, text)| Some((*line, digest_turn(*who, text)?)));
+        let parts = split_turns(turns);
+        summary.sessions_exported += usize::from(!parts.is_empty());
+        for (up_to_line, turns) in parts {
+            summary.turns_exported += turns.len();
             let entry = DigestEntry {
-                session_id: extracted.id,
+                session_id: extracted.id.clone(),
                 harness: extracted.harness.to_string(),
                 host: store.host().to_string(),
-                project: extracted.project,
+                project: extracted.project.clone(),
                 ts: extracted.last_ts.or(modified).unwrap_or(now),
-                up_to_line: extracted.total_lines,
+                up_to_line,
                 turns,
             };
-            summary.turns_exported += entry.turns.len();
-            summary.sessions_exported += 1;
             store.append_digest(&entry, now)?;
         }
 

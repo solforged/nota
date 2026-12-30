@@ -123,7 +123,8 @@ pub struct ExtractedSession {
     pub project: String,
     pub total_lines: usize,
     pub last_ts: Option<Timestamp>,
-    pub turns: Vec<(Who, String)>,
+    /// What the user and the agent said, each with its line in the transcript.
+    pub turns: Vec<(usize, Who, String)>,
     pub is_compiler_session: bool,
 }
 
@@ -262,7 +263,7 @@ impl Places {
 
         let mut turns = Vec::new();
         let mut last_ts: Option<Timestamp> = None;
-        for line in &raw_lines[after_line..] {
+        for (index, line) in raw_lines.iter().enumerate().skip(after_line) {
             let Some(msg) = message(source.format, line) else {
                 continue;
             };
@@ -278,7 +279,7 @@ impl Places {
                 }
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
-                    turns.push((who, trimmed.to_string()));
+                    turns.push((index + 1, who, trimmed.to_string()));
                 }
             }
         }

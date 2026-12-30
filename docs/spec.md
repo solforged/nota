@@ -75,7 +75,7 @@ An `undo` event cancels the matching `(card_id, target_ts)` review event before 
 ### Scrubbed session digests (`data/digest/<host>-YYYY-MM.jsonl`)
 
 - `nota digest` tracks per-host file line watermarks in `$XDG_STATE_HOME/nota/digest-state.json`.
-- Exports only user/assistant conversational text (no tool calls, tool outputs, thinking blocks, or `<!-- nota-compile -->` compiler self-sessions), redacting recognizable secret patterns and capping turn lengths.
+- Exports only user/assistant conversational text (no tool calls, tool outputs, thinking blocks, or `<!-- nota-compile -->` compiler self-sessions), redacting recognizable secret patterns and capping turn lengths. A chat with more than 80 new turns is split into several digests.
 - `nota digest --stdin` takes part of one chat from a harness without transcript files, such as Hermes: `{"session_id":"…","harness":"hermes","project":"…","turns":[{"who":"you|agent","text":"…"}]}`, with at most 80 turns and an optional `project`. It scrubs and caps text the same way, and uses the time in milliseconds as `up_to_line`.
 - `nota find` searches the digests of sessions whose transcript isn't on this machine. Their pointers are `<session>:<line>.<turn>`, naming a line of the digest file, and stop working once that file is pruned.
 - Writes into the current UTC month (`<host>-YYYY-MM.jsonl`) so closed past months are never reopened after pruning.

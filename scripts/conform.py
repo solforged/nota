@@ -798,6 +798,31 @@ def digest_scrubs_secrets_skips_compiler_sessions_and_compiles_with_pruning(home
 
 
 @case
+def a_long_chat_is_digested_whole_and_compiled_in_parts(home):
+    turns = [
+        said("user" if n % 2 else "assistant", f"05:{n // 60:02}:{n % 60:02}", f"turn {n:03}")
+        for n in range(200)
+    ]
+    # One message with several blocks must not be split between two digests.
+    turns[79] = said("user", "05:01:19", "turn 079", "same line")
+    home.omp(*turns)
+    state = str(home.root / "state.json")
+    includes(
+        home.prints("digest", "--state", state, "--min-age-secs", "0", "--lookback-days", "100000"),
+        "exported 1 sessions (201 turns, 0 active skipped)\n",
+    )
+
+    manifest = str(home.root / "manifest.json")
+    seen = []
+    while packed := home.prints("compile-pack", "--max-bytes", "1", "--manifest-out", manifest):
+        part = re.findall(r"turn \d{3}|same line", packed)
+        equal(len(part) <= 81, True)
+        seen += part
+        home.prints("compile-finish", "--ok", "--manifest", manifest)
+    equal(seen, [f"turn {n:03}" for n in range(80)] + ["same line"] + [f"turn {n:03}" for n in range(80, 200)])
+
+
+@case
 def rules_switches_between_thin_in_git_repo_and_rich_outside(home):
     home.write(
         "wiki/user.md",
