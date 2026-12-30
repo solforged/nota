@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use jiff::{SignedDuration, Timestamp, civil::Date, tz::TimeZone};
 use regex::bytes::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -119,6 +119,81 @@ fn save_digest_state(path: &Path, state: &DigestState) -> Result<()> {
     atomic_write(path, json.as_bytes())
 }
 
+/// A turn as digests keep it, or nothing if no text is left.
+fn digest_turn(who: Who, text: &str) -> Option<DigestTurn> {
+    let text = compact_turn(text, TURN_MAX_BYTES);
+    (!text.is_empty()).then(|| DigestTurn {
+        who: who.label().to_string(),
+        text,
+    })
+}
+
+/// Part of a chat, sent by a harness that keeps no transcript file nota can read.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Chunk {
+    session_id: String,
+    harness: String,
+    #[serde(default)]
+    project: String,
+    turns: Vec<ChunkTurn>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChunkTurn {
+    who: Speaker,
+    text: String,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Speaker {
+    You,
+    Agent,
+}
+
+/// Scrubs one JSON chunk of a chat and appends it as a digest. Returns the turns kept.
+pub fn digest_chunk(store: &Store, json: &str, now: Timestamp) -> Result<usize> {
+    let chunk: Chunk = serde_json::from_str(json).context("reading the chat from stdin")?;
+    if chunk.session_id.trim().is_empty() || chunk.harness.trim().is_empty() {
+        bail!("a chat needs a session_id and a harness");
+    }
+    if chunk.turns.len() > SESSION_MAX_TURNS {
+        bail!(
+            "{} turns at once; send at most {SESSION_MAX_TURNS}",
+            chunk.turns.len()
+        );
+    }
+    let turns: Vec<DigestTurn> = chunk
+        .turns
+        .iter()
+        .filter_map(|turn| {
+            let who = match turn.who {
+                Speaker::You => Who::You,
+                Speaker::Agent => Who::Agent,
+            };
+            digest_turn(who, &turn.text)
+        })
+        .collect();
+    let kept = turns.len();
+    if kept > 0 {
+        let entry = DigestEntry {
+            session_id: chunk.session_id,
+            harness: chunk.harness,
+            host: store.host().to_string(),
+            project: chunk.project,
+            ts: now,
+            // There are no lines to count, and the compiler only needs a number that
+            // grows with each chunk, even after older digests are pruned.
+            up_to_line: usize::try_from(now.as_millisecond())?,
+            turns,
+        };
+        store.append_digest(&entry, now)?;
+    }
+    Ok(kept)
+}
+
 pub fn extract_digests(
     store: &Store,
     places: &Places,
@@ -173,14 +248,10 @@ pub fn extract_digests(
             if !matches!(who, Who::You | Who::Agent) {
                 continue;
             }
-            let text = compact_turn(&raw_text, TURN_MAX_BYTES);
-            if text.is_empty() {
+            let Some(turn) = digest_turn(who, &raw_text) else {
                 continue;
-            }
-            turns.push(DigestTurn {
-                who: who.label().to_string(),
-                text,
-            });
+            };
+            turns.push(turn);
             if turns.len() >= SESSION_MAX_TURNS {
                 break;
             }

@@ -353,6 +353,9 @@ struct DigestArgs {
     /// Ignore untracked sessions older than this many days
     #[arg(long, default_value_t = 14)]
     lookback_days: i64,
+    /// Read part of one chat as JSON from stdin instead, for harnesses without transcript files
+    #[arg(long, conflicts_with_all = ["state", "min_age_secs", "lookback_days"])]
+    stdin: bool,
 }
 
 #[derive(Args)]
@@ -472,6 +475,11 @@ fn main() -> Result<()> {
         Some(Command::Save(args)) => save(&store, args)?,
         Some(Command::Card(cmd)) => card(&store, cmd)?,
         Some(Command::Review(args)) => review(&store, args)?,
+        Some(Command::Digest(DigestArgs { stdin: true, .. })) => {
+            let json = io::read_to_string(io::stdin()).context("reading stdin")?;
+            let turns = digest::digest_chunk(&store, &json, Timestamp::now())?;
+            format!("digested {turns} turns\n")
+        }
         Some(Command::Digest(args)) => {
             let state_path = args
                 .state

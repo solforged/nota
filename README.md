@@ -32,6 +32,7 @@ nota review --card c-7k2m --rate good             # non-interactive single ratin
 nota review --undo c-7k2m                         # undo the latest review for a card
 
 nota digest                                       # extract scrubbed local session digests
+nota digest --stdin < chat.json                   # digest part of a chat sent by a harness
 nota render                                       # render daily/, entities/glossary.md, and index.md
 nota check [--strict]                             # validate OKF v0.3 frontmatter, links, and trust
 

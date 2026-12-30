@@ -95,8 +95,8 @@ class Home:
         equal((ran.code, ran.err), (0, ""))
         return ran.out
 
-    def refuses(self, reason, *args, cwd=None, **env):
-        ran = self.run(*args, cwd=cwd, **env)
+    def refuses(self, reason, *args, stdin=None, cwd=None, **env):
+        ran = self.run(*args, stdin=stdin, cwd=cwd, **env)
         equal((ran.code, ran.out), (1, ""))
         includes(ran.err, reason)
 
@@ -618,6 +618,45 @@ def only_hermes_is_told_unreviewed_facts_and_the_newest_come_first(home):
     includes(hermes, f"\n{30 - len(shown)} older facts aren't shown; `nota fact` lists all of them.\n")
     for others in ([], ["--harness", "claude"], ["--harness", "hermes", "--subagent"]):
         equal("fact 29" in home.prints("rules", *others), False)
+
+
+@case
+def a_chat_sent_on_stdin_is_scrubbed_searched_and_compiled_once(home):
+    token = "gh" + "p_" + "a" * 30
+
+    def chat(*turns, **more):
+        turns = [{"who": who, "text": text} for who, text in turns]
+        return json.dumps({"session_id": "20261230_113012_ab12cd34", "harness": "hermes", "turns": turns, **more})
+
+    def send(*turns):
+        return home.prints("digest", "--stdin", stdin=chat(*turns))
+
+    equal(send(("you", f"zebra {token}"), ("agent", " \n "), ("agent", "Noted.")), "digested 2 turns\n")
+    equal(send(("you", " ")), "digested 0 turns\n")
+    includes(home.prints("find", "zebra"), f":1.1  {today()}  hermes@{HOST}  you\n    zebra [REDACTED]\n")
+    # The chat doing the asking is left out.
+    includes(home.prints("find", "zebra", HERMES_SESSION_ID="20261230_113012_ab12cd34"), "nota find: 0 matches")
+
+    manifest = home.root / "manifest.json"
+    includes(home.prints("compile-pack", "--manifest-out", str(manifest)), "zebra [REDACTED]")
+    home.prints("compile-finish", "--ok", "--manifest", str(manifest))
+    equal(home.prints("compile-pack"), "")
+    # A later part of the same chat is still new to the compiler.
+    send(("you", "a second zebra"))
+    later = home.prints("compile-pack")
+    includes(later, "a second zebra")
+    equal("[REDACTED]" in later, False)
+
+    before = [path.read_bytes() for path in (home.root / "wiki/data/digest").iterdir()]
+    for reason, stdin in (
+        ("reading the chat from stdin", "{"),
+        ("unknown variant `tool`", chat(("tool", "x"))),
+        ("a chat needs a session_id", chat(("you", "x"), session_id=" ")),
+        ("81 turns at once; send at most 80", chat(*[("you", "x")] * 81)),
+    ):
+        home.refuses(reason, "digest", "--stdin", stdin=stdin)
+    home.misused("digest", "--stdin", "--min-age-secs", "0")
+    equal([path.read_bytes() for path in (home.root / "wiki/data/digest").iterdir()], before)
 
 
 # Activity log, rendering, OKF check, digest, compile plumbing, and thin/rich wake
