@@ -1,0 +1,8 @@
+name: nota
+version: 0.2.0
+description: "Nota as Hermes's memory: names, facts, logs, past sessions, and a personal wiki."
+hooks:
+  - on_turn_start
+  - on_session_end
+  - on_session_switch
+  - on_pre_compress

@@ -42,13 +42,28 @@ nota open 01a29b86-1160:216 -C 2                  # open a pointer, save, log, f
 
 Harnesses call hidden `nota rules [--mode auto|thin|rich] [--subagent] [--harness claude|agy|hermes]` and `nota reminder`. The single-host background compiler calls hidden `nota compile-pack` and `nota compile-finish`. Set `NOTA_DISABLE=1` (or `MEMO_DISABLE=1`) to disable `nota` in a session.
 
+## Hermes Agent
+
+`hermes/` is a memory provider for [Hermes Agent](https://hermes-agent.nousresearch.com). Put `nota` on Hermes's `PATH`, link the folder to `~/.hermes/plugins/nota`, and set this in `~/.hermes/config.yaml`:
+
+```yaml
+memory:
+  memory_enabled: false        # turns off MEMORY.md
+  user_profile_enabled: false  # turns off USER.md
+  provider: nota
+```
+
+Leave the `memory` toolset on, since Hermes ties providers to it. To pick the model that finds facts, set `auxiliary.nota_facts` or use Hermes's model picker.
+
 ## Development
 
 ```sh
 nix flake check
 nix develop -c cargo clippy --all-targets -- -D warnings
 nix develop -c cargo test
+nix develop -c cargo build
 nix develop -c python3 scripts/conform.py target/debug/nota
+nix develop -c python3 scripts/conform_hermes.py target/debug/nota
 ```
 
 See [docs/spec.md](docs/spec.md) for the design and storage schema.

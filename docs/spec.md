@@ -96,5 +96,9 @@ An `undo` event cancels the matching `(card_id, target_ts)` review event before 
   - **Rich mode** (outside a git repo, or inside `~/wiki`): thin mode plus the 2 most recent `daily/` logs.
   - **Subagents (`--subagent`):** read-only lookup/search instructions and sorted active names only.
   - **Hermes (`--harness hermes`):** plain text, plus up to 3,500 bytes of unreviewed facts, newest first. Other harnesses get a fact only once it is in `user.md`, though `nota find` shows it as unreviewed.
+- **Hermes plugin (`hermes/`):** the only memory Hermes has once its built-in store is off.
+  - After 30 quiet minutes, on `/new`, when a chat ends, and before compression, it sends the turns since the last time to `nota digest --stdin`, then asks Hermes's model for at most 5 facts and adds or corrects them with `nota fact`. Scheduled runs and subagents write nothing.
+  - Turns wait in memory until then, so a crash loses at most what was said since the last time. Hermes still has them in its own session store.
+  - If nota or the model fails, Hermes says so, right away on the command line and with the next message elsewhere, and never falls back to its built-in store.
 - **Human (`nota reminder`):** shown quietly at the start of a new interactive session outside the agent's context (rotating waiting save, due FSRS cards, compiler failures or >48h staleness from `data/state/compiler-status.json`, and pending `draft`/stale/changed-since-verified wiki pages). Costs zero tokens.
 - **Escape hatch:** `NOTA_DISABLE=1` or `MEMO_DISABLE=1` silences harness hooks and refuses interactive commands.

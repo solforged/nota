@@ -74,6 +74,12 @@
             touch "$out"
           '';
 
+          hermes = pkgs.runCommand "nota-hermes" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+            export TZDIR=${pkgs.tzdata}/share/zoneinfo
+            python3 ${self}/scripts/conform_hermes.py ${nota}/bin/nota
+            touch "$out"
+          '';
+
           fmt = pkgs.runCommand "nota-fmt" { nativeBuildInputs = [ pkgs.rustfmt ]; } ''
             cd ${self}
             rustfmt --edition 2024 --check src/*.rs
