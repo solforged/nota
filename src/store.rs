@@ -300,7 +300,7 @@ impl Entries {
     }
 }
 
-fn sorted_jsonl_files(dir: &Path) -> Result<Vec<PathBuf>> {
+pub fn sorted_jsonl_files(dir: &Path) -> Result<Vec<PathBuf>> {
     if !dir.exists() {
         return Ok(Vec::new());
     }

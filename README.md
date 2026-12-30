@@ -31,7 +31,7 @@ nota digest                                       # extract scrubbed local sessi
 nota render                                       # render daily/, entities/glossary.md, and index.md
 nota check [--strict]                             # validate OKF v0.3 frontmatter, links, and trust
 
-nota find porson license                          # search sessions, notes, logs, names, saves, cards
+nota find porson license                          # search sessions, synced digests, notes, and entries
 nota open 01a29b86-1160:216 -C 2                  # open a pointer, save, log, card, or name
 ```
 

@@ -1,4 +1,5 @@
-//! Searches past local sessions and plain Markdown notes. Nothing is copied, summarized, or indexed.
+//! Searches past local sessions, digests of sessions kept elsewhere, and plain Markdown notes.
+//! Nothing is copied, summarized, or indexed.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -17,6 +18,8 @@ use memchr::{memchr, memchr_iter, memrchr};
 use regex::bytes::{Regex, RegexBuilder};
 use serde_json::Value;
 
+use crate::store::{DigestEntry, sorted_jsonl_files};
+
 /// First line of `nota find` output. Earlier searches are not evidence, so it also marks
 /// tool output to leave out.
 pub const FIND_HEADER: &str = "nota find:";
@@ -28,7 +31,11 @@ pub const COMPILE_MARKER: &str = "<!-- nota-compile -->";
 const SNIPPET: usize = 240;
 const PER_SESSION: usize = 2;
 /// Enough of a session's ID to be unique: the whole timestamp of a UUIDv7.
-pub const ID_PREFIX: usize = 13;
+const ID_PREFIX: usize = 13;
+
+pub fn short_id(id: &str) -> &str {
+    id.get(..ID_PREFIX).unwrap_or(id)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -287,18 +294,44 @@ impl Places {
         })
     }
 
+    fn digest_files(&self) -> Result<Vec<PathBuf>> {
+        sorted_jsonl_files(&self.vault.join("data/digest"))
+    }
+
     /// Searches everything except the session asking, whose own words would match.
     pub fn find(&self, words: &[String], asking: Option<&str>, limit: usize) -> Result<Found> {
-        let mut sources = self.sessions();
-        sources.retain(|source| asking.is_none_or(|id| source.id != id));
-        sources.extend(self.notes());
+        let sessions = self.sessions();
+        let notes = self.notes();
+        let mut sources: Vec<&Source> = sessions
+            .iter()
+            .filter(|source| asking.is_none_or(|id| source.id != id))
+            .chain(&notes)
+            .collect();
         // Hits that sort the same stay in this order, so a search is deterministic.
         sources.sort_unstable_by(|a, b| a.path.as_os_str().cmp(b.path.as_os_str()));
+
+        // A session whose whole transcript is here needs no digest.
+        let skip: HashSet<&str> = sessions
+            .iter()
+            .map(|source| source.id.as_str())
+            .chain(asking)
+            .collect();
+        let digests = self
+            .digest_files()?
+            .iter()
+            .map(|path| fs::read(path).with_context(|| format!("reading {}", path.display())))
+            .collect::<Result<Vec<_>>>()?;
 
         let mut hits = Vec::new();
         let mut need = words.len();
         while need > 0 {
-            hits = scan(&sources, &Finder::new(words, need)?);
+            let finder = Finder::new(words, need)?;
+            hits = scan(&sources, &finder);
+            hits.extend(
+                digests
+                    .iter()
+                    .flat_map(|text| scan_digest(text, &finder, &skip)),
+            );
             if !hits.is_empty() {
                 break;
             }
@@ -363,6 +396,49 @@ impl Places {
             bail!("nothing was said by line {line} of {id}");
         }
         Ok(messages)
+    }
+
+    /// The digested turn a pointer names, with `around` turns on each side from its chunk.
+    pub fn open_digest(
+        &self,
+        id: &str,
+        line: usize,
+        turn: usize,
+        around: usize,
+    ) -> Result<Vec<(usize, Message)>> {
+        let mut found: Option<DigestEntry> = None;
+        for path in self.digest_files()? {
+            let text = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+            let entry = line
+                .checked_sub(1)
+                .and_then(|index| text.split(|&b| b == b'\n').nth(index))
+                .and_then(|line| serde_json::from_slice::<DigestEntry>(line).ok())
+                .filter(|entry| entry.session_id.starts_with(id));
+            if let Some(entry) = entry
+                && found.replace(entry).is_some()
+            {
+                bail!("more than one digest matches {id}:{line}; use more of the ID");
+            }
+        }
+        let entry = found.with_context(|| format!("no digest of session {id} at line {line}"))?;
+        if turn == 0 || turn > entry.turns.len() {
+            bail!("{id}:{line} has {} turns", entry.turns.len());
+        }
+        let first = turn.saturating_sub(around).max(1);
+        Ok(entry
+            .turns
+            .into_iter()
+            .enumerate()
+            .skip(first - 1)
+            .take(turn.saturating_add(around) - first + 1)
+            .map(|(index, said)| {
+                let message = Message {
+                    at: Some(entry.ts),
+                    parts: vec![(speaker(&said.who), said.text)],
+                };
+                (index + 1, message)
+            })
+            .collect())
     }
 }
 
@@ -439,7 +515,45 @@ impl Finder {
     }
 }
 
-fn scan(sources: &[Source], finder: &Finder) -> Vec<Hit> {
+/// Who a digest says was speaking; digests hold nothing but the two sides of a chat.
+fn speaker(label: &str) -> Who {
+    if label == Who::You.label() {
+        Who::You
+    } else {
+        Who::Agent
+    }
+}
+
+fn scan_digest(text: &[u8], finder: &Finder, skip: &HashSet<&str>) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    for (number, line) in finder.lines(text) {
+        let Ok(entry) = serde_json::from_slice::<DigestEntry>(line) else {
+            continue;
+        };
+        if skip.contains(entry.session_id.as_str()) {
+            continue;
+        }
+        let topic = if entry.project.is_empty() {
+            &entry.harness
+        } else {
+            &entry.project
+        };
+        for (index, turn) in entry.turns.iter().enumerate() {
+            if finder.matches(turn.text.as_bytes()) {
+                hits.push(Hit {
+                    pointer: format!("{}:{number}.{}", short_id(&entry.session_id), index + 1),
+                    project: format!("{topic}@{}", entry.host),
+                    at: Some(entry.ts),
+                    who: speaker(&turn.who),
+                    snippet: snippet(finder, &turn.text),
+                });
+            }
+        }
+    }
+    hits
+}
+
+fn scan(sources: &[&Source], finder: &Finder) -> Vec<Hit> {
     let next = AtomicUsize::new(0);
     let hits = Mutex::new(Vec::new());
     let workers = thread::available_parallelism().map_or(4, usize::from);
@@ -480,7 +594,7 @@ fn scan_source(source: &Source, finder: &Finder) -> Vec<Hit> {
             }
             let id = match source.format {
                 Format::Note => source.id.as_str(),
-                _ => source.id.get(..ID_PREFIX).unwrap_or(&source.id),
+                _ => short_id(&source.id),
             };
             hits.push(Hit {
                 pointer: format!("{id}:{number}"),

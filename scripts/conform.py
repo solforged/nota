@@ -519,6 +519,46 @@ def open_handles_pointers_context_and_errors(home):
     )
 
 
+@case
+def digests_of_sessions_kept_elsewhere_are_searched_and_opened(home):
+    def digest(session, line, *turns, host="sigil", project="pinax"):
+        return {
+            "session_id": session,
+            "harness": "omp",
+            "host": host,
+            "project": project,
+            "ts": "2026-12-21T12:00:00Z",
+            "up_to_line": line,
+            "turns": [{"who": who, "text": text} for who, text in turns],
+        }
+
+    away = "01a2aaaa-0001-77ad-af85-42108798920e"
+    home.omp(said("user", "05:00:00", "zebra here"))
+    home.write(
+        "wiki/data/digest/sigil-2026-12.jsonl",
+        "not json about a zebra\n"
+        + lines(
+            digest(SESSION, 9, ("you", "zebra repeated in a digest")),
+            digest(away, 4, ("you", "one"), ("agent", "a zebra away"), ("you", "three")),
+        ),
+    )
+    out = home.prints("find", "zebra")
+    includes(out, "nota find: 2 matches in 2 places\n")
+    includes(out, "01a2aaaa-0001:3.2  2026-12-21  pinax@sigil  agent\n    a zebra away\n")
+    equal("repeated in a digest" in out, False)
+
+    equal(
+        home.prints("open", "01a2aaaa-0001:3.2"),
+        "## 01a2aaaa-0001:3.2  2026-12-21 07:00  agent\na zebra away\n\n",
+    )
+    around = home.prints("open", "01a2aaaa-0001:3.2", "-C", "9")
+    equal(re.findall(r"^## \S+", around, re.M), [f"## 01a2aaaa-0001:3.{n}" for n in (1, 2, 3)])
+    home.refuses("01a2aaaa-0001:3 has 3 turns", "open", "01a2aaaa-0001:3.4")
+    home.refuses("01a2aaaa-0001:3 has 3 turns", "open", "01a2aaaa-0001:3.0")
+    home.refuses("no digest of session 01a2aaaa-0001 at line 1", "open", "01a2aaaa-0001:1.1")
+    home.refuses("no digest of session 01a2aaaa-0001 at line 0", "open", "01a2aaaa-0001:0.1")
+
+
 # Activity log, rendering, OKF check, digest, compile plumbing, and thin/rich wake
 
 

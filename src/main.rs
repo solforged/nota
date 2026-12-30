@@ -23,7 +23,7 @@ use fsrs::{
     CardStage, FsrsConfig, Rating, ReviewEvent, count_reviewed_on_day, format_duration,
     last_active_review_ts, preview_intervals, replay_events, step,
 };
-use record::{FIND_HEADER, ID_PREFIX, Places};
+use record::{FIND_HEADER, Places, short_id};
 use store::{
     Body, By, CARD_MAX, Card, DECK_MAX, Entries, Entry, LINE_MAX, Log, Name, QUOTE_MAX, Save,
     State, Store, TAG_MAX, multiline, one_line,
@@ -372,7 +372,7 @@ fn session() -> Option<Session> {
         .iter()
         .filter(|&&b| b == b'\n')
         .count();
-    let pointer = format!("{}:{lines}", id.get(..ID_PREFIX).unwrap_or(&id));
+    let pointer = format!("{}:{lines}", short_id(&id));
     Some(Session { id, pointer })
 }
 
@@ -1542,17 +1542,30 @@ fn open(store: &Store, places: &Places, what: &str, context: usize) -> Result<St
     if let Some((entry, name)) = entries.name(what) {
         return Ok(definition(entry, name) + "\n");
     }
-    let pointer = what
-        .rsplit_once(':')
-        .and_then(|(id, line)| Some((id, line.parse::<usize>().ok()?)));
-    let Some((id, line)) = pointer else {
+    // `<session>:<line>`, or `<session>:<line>.<turn>` in a digest.
+    let pointer = what.rsplit_once(':').and_then(|(id, place)| {
+        let (line, turn) = match place.split_once('.') {
+            Some((line, turn)) => (line, Some(turn.parse::<usize>().ok()?)),
+            None => (place, None),
+        };
+        Some((id, line.parse::<usize>().ok()?, turn))
+    });
+    let Some((id, line, turn)) = pointer else {
         bail!("{what} is not a pointer, a saved item, a log entry, a card, or a name");
     };
     if id.contains('/') {
         bail!("{id} is a file; read it directly, at line {line}");
     }
+    let messages = match turn {
+        Some(turn) => places.open_digest(id, line, turn, context)?,
+        None => places.open(id, line, context)?,
+    };
     let mut out = String::new();
-    for (line, message) in places.open(id, line, context)? {
+    for (number, message) in messages {
+        let place = match turn {
+            Some(_) => format!("{line}.{number}"),
+            None => number.to_string(),
+        };
         let at = message.at.map(|at| {
             at.to_zoned_datetime(TimeZone::system())
                 .strftime("%Y-%m-%d %H:%M")
@@ -1561,7 +1574,7 @@ fn open(store: &Store, places: &Places, what: &str, context: usize) -> Result<St
         for (who, text) in message.parts {
             let _ = writeln!(
                 out,
-                "## {id}:{line}  {}  {}\n{}\n",
+                "## {id}:{place}  {}  {}\n{}\n",
                 at.as_deref().unwrap_or(""),
                 who.label(),
                 text.trim_end()
