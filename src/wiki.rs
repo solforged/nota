@@ -3,12 +3,13 @@
 //! context assembly.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
+use saphyr::{AnnotatedMapping, AnnotatedSequence, LoadableYamlNode, MarkedYaml, Scalar, YamlData};
 
 use crate::store::{Entries, Entry, Log, Name};
 
@@ -51,6 +52,18 @@ impl DocStatus {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verification {
+    pub by: String,
+    pub at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FrontmatterIssue {
+    LegacyKey { key: String, line: usize },
+    IncompleteVerification { line: usize, missing: String },
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Frontmatter {
     pub okf_version: Option<String>,
@@ -64,12 +77,25 @@ pub struct Frontmatter {
     pub generated_by: Option<String>,
     pub generated_at: Option<String>,
     pub updated_at: Option<String>,
-    pub verified_at: Option<String>,
-    pub verified_by: Option<String>,
-    pub trust: Option<String>,
+    pub verified: Vec<Verification>,
     pub stale_after: Option<String>,
     pub superseded_by: Option<String>,
+    pub issues: Vec<FrontmatterIssue>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FrontmatterParseError {
+    line: usize,
+    message: String,
+}
+
+impl fmt::Display for FrontmatterParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FrontmatterParseError {}
 
 #[derive(Clone, Debug)]
 pub struct ParsedDoc<'a> {
@@ -137,88 +163,6 @@ enum FoundLink {
     Markdown { line: usize, target: String },
 }
 
-fn unquote_yaml(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        let inner = &trimmed[1..trimmed.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                    None => out.push('\\'),
-                }
-            } else {
-                out.push(ch);
-            }
-        }
-        return out;
-    }
-    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
-        return trimmed[1..trimmed.len() - 1].replace("''", "'");
-    }
-    // Strip unquoted inline comment (` # ...`).
-    if let Some(pos) = trimmed.find(" #") {
-        return trimmed[..pos].trim_end().to_string();
-    }
-    trimmed.to_string()
-}
-
-fn parse_flow_list(raw: &str) -> Option<Vec<String>> {
-    let trimmed = raw.trim();
-    let inner = trimmed.strip_prefix('[')?.strip_suffix(']')?.trim();
-    if inner.is_empty() {
-        return Some(Vec::new());
-    }
-    let mut items = Vec::new();
-    let mut current = String::new();
-    let mut quote: Option<char> = None;
-    let mut escape = false;
-    for ch in inner.chars() {
-        if escape {
-            current.push(ch);
-            escape = false;
-            continue;
-        }
-        if let Some(q) = quote {
-            current.push(ch);
-            if ch == '\\' && q == '"' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => {
-                quote = Some(ch);
-                current.push(ch);
-            }
-            ',' => {
-                let val = unquote_yaml(&current);
-                if !val.is_empty() {
-                    items.push(val);
-                }
-                current.clear();
-            }
-            _ => current.push(ch),
-        }
-    }
-    let val = unquote_yaml(&current);
-    if !val.is_empty() {
-        items.push(val);
-    }
-    Some(items)
-}
-
 /// Parses optional YAML 1.2 frontmatter (`--- ... ---`) at the top of a Markdown file.
 pub fn parse_markdown(text: &str) -> Result<ParsedDoc<'_>> {
     let rest = if let Some(after) = text.strip_prefix("---\n") {
@@ -254,11 +198,15 @@ pub fn parse_markdown(text: &str) -> Result<ParsedDoc<'_>> {
     }
 
     let (Some(fm_end), Some(body_start)) = (fm_end_offset, body_offset) else {
-        bail!("unterminated YAML frontmatter (missing closing `---`)");
+        return Err(FrontmatterParseError {
+            line: 1,
+            message: "unterminated YAML frontmatter (missing closing `---`)".into(),
+        }
+        .into());
     };
 
     let yaml = &rest[..fm_end];
-    let fm = parse_frontmatter_yaml(yaml)?;
+    let fm = parse_frontmatter_yaml(yaml).map_err(anyhow::Error::new)?;
     Ok(ParsedDoc {
         frontmatter: Some(fm),
         body: &rest[body_start..],
@@ -266,97 +214,166 @@ pub fn parse_markdown(text: &str) -> Result<ParsedDoc<'_>> {
     })
 }
 
-fn parse_frontmatter_yaml(yaml: &str) -> Result<Frontmatter> {
+fn parse_frontmatter_yaml(yaml: &str) -> std::result::Result<Frontmatter, FrontmatterParseError> {
+    let docs = MarkedYaml::load_from_str(yaml).map_err(|err| FrontmatterParseError {
+        line: err.marker().line() + 1,
+        message: format!("invalid YAML frontmatter: {}", err.info()),
+    })?;
+    let Some(root) = docs.first() else {
+        return Ok(Frontmatter::default());
+    };
+    let Some(mapping) = yaml_mapping(root) else {
+        if matches!(root.data, YamlData::Value(Scalar::Null)) {
+            return Ok(Frontmatter::default());
+        }
+        return Err(FrontmatterParseError {
+            line: root.span.start.line() + 1,
+            message: "invalid YAML frontmatter: root must be a mapping".into(),
+        });
+    };
+
     let mut fm = Frontmatter::default();
-    let mut current_section: Option<String> = None;
-
-    for (idx, raw_line) in yaml.lines().enumerate() {
-        let line_num = idx + 2;
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+    for (key_node, value_node) in mapping {
+        let Some(key) = yaml_scalar(key_node) else {
             continue;
-        }
-        let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
-        if raw_line.starts_with('\t') {
-            bail!("frontmatter line {line_num}: tabs are not allowed for YAML indentation");
-        }
-
-        if indent == 0 {
-            let Some((key, value)) = trimmed.split_once(':') else {
-                bail!("frontmatter line {line_num}: expected `key: value`");
-            };
-            let key = key.trim();
-            let val = value.trim();
-            current_section = None;
-
-            if val.is_empty() {
-                current_section = Some(key.to_string());
-                continue;
-            }
-            let scalar = unquote_yaml(val);
-            match key {
-                "okf_version" => fm.okf_version = Some(scalar),
-                "title" => fm.title = Some(scalar),
-                "type" => fm.doc_type = Some(scalar),
-                "status" => {
+        };
+        let line = key_node.span.start.line() + 1;
+        match key.as_str() {
+            "okf_version" => fm.okf_version = yaml_scalar(value_node),
+            "title" => fm.title = yaml_scalar(value_node),
+            "type" => fm.doc_type = yaml_scalar(value_node),
+            "status" => {
+                if let Some(scalar) = yaml_scalar(value_node) {
                     fm.status = DocStatus::parse(&scalar);
                     fm.status_raw = Some(scalar);
                 }
-                "description" => fm.description = Some(scalar),
-                "aliases" => {
-                    if let Some(items) = parse_flow_list(val) {
-                        fm.aliases.extend(items);
-                    } else if !scalar.is_empty() {
-                        fm.aliases.push(scalar);
-                    }
-                }
-                "sources" => {
-                    if let Some(items) = parse_flow_list(val) {
-                        fm.sources.extend(items);
-                    } else if !scalar.is_empty() {
-                        fm.sources.push(scalar);
-                    }
-                }
-                "generated_at" => fm.generated_at = Some(scalar),
-                "updated_at" => fm.updated_at = Some(scalar),
-                "verified_at" => fm.verified_at = Some(scalar),
-                "verified_by" => fm.verified_by = Some(scalar),
-                "trust" => fm.trust = Some(scalar),
-                "stale_after" => fm.stale_after = Some(scalar),
-                "superseded_by" => fm.superseded_by = Some(scalar),
-                _ => {}
             }
-        } else {
-            let Some(section) = current_section.as_deref() else {
-                continue;
-            };
-            if let Some(item) = trimmed.strip_prefix("- ") {
-                let item = item.trim();
-                let value = if let Some((_, v)) = item.split_once(':') {
-                    unquote_yaml(v)
-                } else {
-                    unquote_yaml(item)
+            "description" => fm.description = yaml_scalar(value_node),
+            "aliases" => fm.aliases = yaml_string_list(value_node),
+            "sources" => fm.sources = yaml_string_list(value_node),
+            "generated" => {
+                let Some(generated) = yaml_mapping(value_node) else {
+                    continue;
                 };
-                match section {
-                    "aliases" if !value.is_empty() => fm.aliases.push(value),
-                    "sources" if !value.is_empty() => fm.sources.push(value),
-                    _ => {}
-                }
-            } else if let Some((subkey, subval)) = trimmed.split_once(':') {
-                let subkey = subkey.trim();
-                let scalar = unquote_yaml(subval);
-                if section == "generated" {
-                    match subkey {
-                        "by" => fm.generated_by = Some(scalar),
-                        "at" => fm.generated_at = Some(scalar),
+                for (subkey_node, subvalue_node) in generated {
+                    let Some(subkey) = yaml_scalar(subkey_node) else {
+                        continue;
+                    };
+                    match subkey.as_str() {
+                        "by" => fm.generated_by = yaml_scalar(subvalue_node),
+                        "at" => fm.generated_at = yaml_scalar(subvalue_node),
                         _ => {}
                     }
                 }
             }
+            "updated_at" => fm.updated_at = yaml_scalar(value_node),
+            "verified" => parse_verified(value_node, &mut fm),
+            "stale_after" => fm.stale_after = yaml_scalar(value_node),
+            "superseded_by" => fm.superseded_by = yaml_scalar(value_node),
+            "verified_at" | "verified_by" | "trust" => {
+                fm.issues.push(FrontmatterIssue::LegacyKey { key, line });
+            }
+            _ => {}
         }
     }
 
     Ok(fm)
+}
+
+fn yaml_scalar(node: &MarkedYaml<'_>) -> Option<String> {
+    match &node.data {
+        YamlData::Value(Scalar::String(value)) => (!value.is_empty()).then(|| value.to_string()),
+        YamlData::Value(Scalar::Boolean(value)) => Some(value.to_string()),
+        YamlData::Value(Scalar::Integer(value)) => Some(value.to_string()),
+        YamlData::Value(Scalar::FloatingPoint(value)) => Some(value.to_string()),
+        YamlData::Value(Scalar::Null) => None,
+        YamlData::Tagged(_, inner) => yaml_scalar(inner),
+        _ => None,
+    }
+}
+
+fn yaml_mapping<'a, 'input>(
+    node: &'a MarkedYaml<'input>,
+) -> Option<&'a AnnotatedMapping<'input, MarkedYaml<'input>>> {
+    match &node.data {
+        YamlData::Mapping(mapping) => Some(mapping),
+        YamlData::Tagged(_, inner) => yaml_mapping(inner),
+        _ => None,
+    }
+}
+
+fn yaml_sequence<'a, 'input>(
+    node: &'a MarkedYaml<'input>,
+) -> Option<&'a AnnotatedSequence<MarkedYaml<'input>>> {
+    match &node.data {
+        YamlData::Sequence(items) => Some(items),
+        YamlData::Tagged(_, inner) => yaml_sequence(inner),
+        _ => None,
+    }
+}
+
+fn yaml_string_list(node: &MarkedYaml<'_>) -> Vec<String> {
+    if let Some(items) = yaml_sequence(node) {
+        return items.iter().filter_map(yaml_scalar).collect();
+    }
+    yaml_scalar(node).into_iter().collect()
+}
+
+fn parse_verified(node: &MarkedYaml<'_>, fm: &mut Frontmatter) {
+    match &node.data {
+        YamlData::Value(Scalar::Null) => return,
+        YamlData::Value(Scalar::String(value)) if value.is_empty() => return,
+        _ => {}
+    }
+    if let Some(items) = yaml_sequence(node) {
+        for item in items {
+            parse_verified_event(item, fm);
+        }
+    } else if yaml_mapping(node).is_some() {
+        parse_verified_event(node, fm);
+    } else {
+        fm.issues.push(FrontmatterIssue::IncompleteVerification {
+            line: node.span.start.line() + 1,
+            missing: "`by` and `at`".into(),
+        });
+    }
+}
+
+fn parse_verified_event(node: &MarkedYaml<'_>, fm: &mut Frontmatter) {
+    let line = node.span.start.line() + 1;
+    let Some(mapping) = yaml_mapping(node) else {
+        fm.issues.push(FrontmatterIssue::IncompleteVerification {
+            line,
+            missing: "`by` and `at`".into(),
+        });
+        return;
+    };
+    let mut by = None;
+    let mut at = None;
+    for (key_node, value_node) in mapping {
+        let Some(key) = yaml_scalar(key_node) else {
+            continue;
+        };
+        match key.as_str() {
+            "by" => by = yaml_scalar(value_node),
+            "at" => at = yaml_scalar(value_node),
+            _ => {}
+        }
+    }
+    match (by, at) {
+        (Some(by), Some(at)) => fm.verified.push(Verification { by, at }),
+        (by, at) => {
+            let missing = match (by.is_some(), at.is_some()) {
+                (true, false) => "`at`",
+                (false, true) => "`by`",
+                _ => "`by` and `at`",
+            };
+            fm.issues.push(FrontmatterIssue::IncompleteVerification {
+                line,
+                missing: missing.into(),
+            });
+        }
+    }
 }
 
 fn parse_timestamp_or_date(raw: &str) -> Option<(Timestamp, Date)> {
@@ -647,7 +664,7 @@ fn is_daily_path(rel: &Path) -> bool {
 }
 
 /// Validates OKF v0.3 frontmatter, strict relative links (forbidding `[[wikilinks]]`),
-/// broken internal links, trust expiry (`verified_at`), and `stale_after`.
+/// broken internal links, trust expiry (`verified`), and `stale_after`.
 pub fn check_vault(vault: &Path, today: Date) -> Result<CheckReport> {
     let mut report = CheckReport::default();
     let files = collect_markdown_files(vault);
@@ -662,9 +679,12 @@ pub fn check_vault(vault: &Path, today: Date) -> Result<CheckReport> {
         let parsed = match parse_markdown(&text) {
             Ok(doc) => doc,
             Err(err) => {
+                let line = err
+                    .downcast_ref::<FrontmatterParseError>()
+                    .map_or(1, |e| e.line);
                 report.issues.push(Issue {
                     path: rel_str,
-                    line: 1,
+                    line,
                     severity: Severity::Error,
                     message: err.to_string(),
                 });
@@ -675,6 +695,29 @@ pub fn check_vault(vault: &Path, today: Date) -> Result<CheckReport> {
         let reserved = is_reserved_path(rel);
         let daily = is_daily_path(rel);
         let parent_rel = rel.parent().unwrap_or(Path::new(""));
+
+        if let Some(fm) = &parsed.frontmatter {
+            for note in &fm.issues {
+                match note {
+                    FrontmatterIssue::LegacyKey { key, line } => report.issues.push(Issue {
+                        path: rel_str.clone(),
+                        line: *line,
+                        severity: Severity::Error,
+                        message: format!(
+                            "`{key}` is not an OKF v0.3 field; replace it with `verified: [{{ by, at }}]`"
+                        ),
+                    }),
+                    FrontmatterIssue::IncompleteVerification { line, missing } => {
+                        report.issues.push(Issue {
+                            path: rel_str.clone(),
+                            line: *line,
+                            severity: Severity::Warning,
+                            message: format!("ignored `verified` event missing {missing}"),
+                        });
+                    }
+                }
+            }
+        }
 
         if reserved {
             if let Some(fm) = &parsed.frontmatter
@@ -764,12 +807,15 @@ pub fn check_vault(vault: &Path, today: Date) -> Result<CheckReport> {
                 fm.updated_at.as_deref(),
                 &mut report,
             );
-            let parsed_ver = validate_date_field(
-                &rel_str,
-                "verified_at",
-                fm.verified_at.as_deref(),
-                &mut report,
-            );
+            let mut verified_times = Vec::new();
+            for (idx, event) in fm.verified.iter().enumerate() {
+                let field = format!("verified[{idx}].at");
+                if let Some((ts, _)) =
+                    validate_date_field(&rel_str, &field, Some(event.at.as_str()), &mut report)
+                {
+                    verified_times.push(ts);
+                }
+            }
             let parsed_stale = validate_date_field(
                 &rel_str,
                 "stale_after",
@@ -777,21 +823,22 @@ pub fn check_vault(vault: &Path, today: Date) -> Result<CheckReport> {
                 &mut report,
             );
 
-            // OKF v0.3 trust expiry: edits recorded after `verified_at` invalidate verification.
-            if let Some((ver_ts, _)) = parsed_ver {
+            // OKF v0.3 trust expiry: an event is current only when it is at or after
+            // `generated.at`; `updated_at` is also compared to keep existing warnings.
+            if !verified_times.is_empty() {
                 let latest_mod = match (parsed_upd, parsed_gen) {
                     (Some((u, _)), Some((g, _))) => Some(u.max(g)),
                     (Some((u, _)), None) => Some(u),
                     (None, Some((g, _))) => Some(g),
                     (None, None) => None,
                 };
-                if latest_mod.is_some_and(|m| m > ver_ts) {
+                if latest_mod.is_some_and(|m| verified_times.iter().all(|ver_ts| m > *ver_ts)) {
                     report.changed_since_verified += 1;
                     report.issues.push(Issue {
                         path: rel_str.clone(),
                         line: 1,
                         severity: Severity::Warning,
-                        message: "changed since verified (`updated_at` / `generated.at` is newer than `verified_at`)".into(),
+                        message: "changed since verified (`updated_at` / `generated.at` is newer than every `verified` event)".into(),
                     });
                 }
             }
@@ -1120,16 +1167,18 @@ fn scan_concept_pages(vault: &Path) -> Result<Vec<PageMeta>> {
         }
         let text =
             fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        let Ok(parsed) = parse_markdown(&text) else {
-            continue;
+        let (frontmatter, body) = match parse_markdown(&text) {
+            Ok(parsed) => (parsed.frontmatter, parsed.body),
+            // Keep a page with broken frontmatter in the index instead of dropping it.
+            Err(_) => (None, text.as_str()),
         };
-        let fm = parsed.frontmatter.as_ref();
+        let fm = frontmatter.as_ref();
         let activity_day = fm
             .and_then(|f| f.updated_at.as_deref().or(f.generated_at.as_deref()))
             .and_then(parse_timestamp_or_date)
             .map(|(_, d)| d);
         pages.push(PageMeta {
-            title: page_title(&rel, fm, parsed.body),
+            title: page_title(&rel, fm, body),
             status: fm.and_then(|f| f.status),
             description: fm.and_then(|f| f.description.clone()),
             activity_day,
@@ -1723,7 +1772,7 @@ mod tests {
         fs::create_dir_all(vault.join("projects")).unwrap();
         fs::write(
             vault.join("projects/nota.md"),
-            "---\ntype: project\nstatus: stable\ndescription: Personal memory CLI.\nverified_at: 2026-12-20T00:00:00Z\nupdated_at: 2026-12-25T00:00:00Z\nstale_after: 2026-12-21\n---\n\n# Nota\n\nSee [[Broken]] and [missing](../concepts/none.md), but `[[code]]` is ignored.\n",
+            "---\ntype: project\nstatus: stable\ndescription: Personal memory CLI.\ngenerated:\n  by: agent/test\n  at: 2026-12-20T00:00:00Z\nverified:\n  - by: human:test\n    at: 2026-12-20T00:00:00Z\nupdated_at: 2026-12-25T00:00:00Z\nstale_after: 2026-12-21\n---\n\n# Nota\n\nSee [[Broken]] and [missing](../concepts/none.md), but `[[code]]` is ignored.\n",
         )
         .unwrap();
 
@@ -1891,5 +1940,139 @@ mod tests {
         );
         let check = check_vault(&vault, "2026-12-29".parse().unwrap()).unwrap();
         assert_eq!(check.error_count(), 0, "{:?}", check.issues);
+    }
+
+    #[test]
+    fn rejects_invalid_yaml_and_duplicate_keys_with_file_and_line() {
+        let vault = temp_vault("yaml");
+        fs::create_dir_all(vault.join("projects")).unwrap();
+        fs::write(
+            vault.join("projects/broken.md"),
+            "---\ntype: concept\ndescription: The fleet repository: host layout\n---\n\n# Broken\n",
+        )
+        .unwrap();
+        fs::write(
+            vault.join("projects/duplicate.md"),
+            "---\ntype: concept\nstatus: draft\nstatus: stable\n---\n\n# Duplicate\n",
+        )
+        .unwrap();
+
+        let report = check_vault(&vault, "2026-12-29".parse().unwrap()).unwrap();
+        assert_eq!(report.error_count(), 2, "{:?}", report.issues);
+        let broken = report
+            .issues
+            .iter()
+            .find(|i| i.path == "projects/broken.md")
+            .expect("broken YAML page must be reported");
+        assert_eq!(broken.line, 3, "{broken:?}");
+        assert!(broken.message.contains("invalid YAML frontmatter"));
+        let duplicate = report
+            .issues
+            .iter()
+            .find(|i| i.path == "projects/duplicate.md")
+            .expect("duplicate key page must be reported");
+        assert_eq!(duplicate.line, 4, "{duplicate:?}");
+        assert!(duplicate.message.contains("duplicated key"));
+    }
+
+    #[test]
+    fn reads_verified_list_and_single_mapping_as_current_events() {
+        let vault = temp_vault("verified");
+        fs::create_dir_all(vault.join("concepts")).unwrap();
+        fs::write(
+            vault.join("concepts/list.md"),
+            "---\ntype: concept\nstatus: stable\ngenerated:\n  by: agent/test\n  at: 2026-12-20T00:00:00Z\nverified:\n  - by: human:test\n    at: 2026-12-21T00:00:00Z\n  - by: process:test\n    at: 2026-12-19T00:00:00Z\n---\n\n# List\n",
+        )
+        .unwrap();
+        fs::write(
+            vault.join("concepts/single.md"),
+            "---\ntype: concept\nstatus: stable\ngenerated:\n  by: agent/test\n  at: 2026-12-20T00:00:00Z\nverified: { by: human:test, at: 2026-12-21T00:00:00Z }\n---\n\n# Single\n",
+        )
+        .unwrap();
+
+        let report = check_vault(&vault, "2026-12-29".parse().unwrap()).unwrap();
+        assert_eq!(report.error_count(), 0, "{:?}", report.issues);
+        assert_eq!(report.warning_count(), 0, "{:?}", report.issues);
+        assert_eq!(report.changed_since_verified, 0);
+    }
+
+    #[test]
+    fn warns_when_generated_is_newer_than_every_verified_event() {
+        let vault = temp_vault("stale-verification");
+        fs::create_dir_all(vault.join("concepts")).unwrap();
+        fs::write(
+            vault.join("concepts/old.md"),
+            "---\ntype: concept\nstatus: stable\ngenerated:\n  by: agent/test\n  at: 2026-12-25T00:00:00Z\nverified: { by: human:test, at: 2026-12-20T00:00:00Z }\n---\n\n# Old verification\n",
+        )
+        .unwrap();
+
+        let report = check_vault(&vault, "2026-12-29".parse().unwrap()).unwrap();
+        assert_eq!(report.error_count(), 0, "{:?}", report.issues);
+        assert_eq!(report.changed_since_verified, 1);
+        assert_eq!(report.warning_count(), 1, "{:?}", report.issues);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.message.contains("changed since verified"))
+        );
+    }
+
+    #[test]
+    fn ignores_incomplete_verified_events_with_a_warning() {
+        let vault = temp_vault("incomplete-verified");
+        fs::create_dir_all(vault.join("concepts")).unwrap();
+        fs::write(
+            vault.join("concepts/partial.md"),
+            "---\ntype: concept\nstatus: stable\ngenerated:\n  by: agent/test\n  at: 2026-12-20T00:00:00Z\nverified:\n  - by: human:test\n  - { by: process:test, at: 2026-12-21T00:00:00Z }\n---\n\n# Partial\n",
+        )
+        .unwrap();
+
+        let report = check_vault(&vault, "2026-12-29".parse().unwrap()).unwrap();
+        assert_eq!(report.error_count(), 0, "{:?}", report.issues);
+        assert_eq!(report.warning_count(), 1, "{:?}", report.issues);
+        assert_eq!(report.changed_since_verified, 0);
+        assert!(report.issues.iter().any(|i| {
+            i.severity == Severity::Warning
+                && i.message.contains("ignored `verified` event missing `at`")
+        }));
+    }
+
+    #[test]
+    fn rejects_legacy_verification_keys() {
+        let vault = temp_vault("legacy");
+        fs::create_dir_all(vault.join("concepts")).unwrap();
+        fs::write(
+            vault.join("concepts/legacy.md"),
+            "---\ntype: concept\nstatus: stable\nverified_at: 2026-12-20T00:00:00Z\nverified_by: human:test\ntrust: human-reviewed\n---\n\n# Legacy\n",
+        )
+        .unwrap();
+
+        let report = check_vault(&vault, "2026-12-29".parse().unwrap()).unwrap();
+        assert_eq!(report.error_count(), 3, "{:?}", report.issues);
+        for key in ["verified_at", "verified_by", "trust"] {
+            assert!(report.issues.iter().any(|i| {
+                i.severity == Severity::Error
+                    && i.message.contains(key)
+                    && i.message.contains("`verified:")
+            }));
+        }
+    }
+
+    #[test]
+    fn render_keeps_unparseable_pages_in_the_index() {
+        let vault = temp_vault("broken-index");
+        fs::create_dir_all(vault.join("concepts")).unwrap();
+        let broken_path = vault.join("concepts/broken.md");
+        let broken = "---\ntype: concept\ndescription: Broken: YAML\n---\n\n# Broken heading\n";
+        fs::write(&broken_path, broken).unwrap();
+        let store = Store::new(vault.join("data"), "hyperion".into());
+        let entries = store.load().unwrap();
+
+        render_vault(&vault, &entries, None).unwrap();
+
+        let sub_index = fs::read_to_string(vault.join("concepts/index.md")).unwrap();
+        assert!(sub_index.contains("(broken.md)"), "{sub_index}");
+        assert_eq!(fs::read_to_string(&broken_path).unwrap(), broken);
     }
 }

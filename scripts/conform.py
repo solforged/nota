@@ -711,7 +711,7 @@ def check_enforces_okf_frontmatter_relative_links_and_trust_expiry(home):
     home.write("wiki/log.md", "---\ntype: log\n---\n\n# Log\n")
     home.write(
         "wiki/concepts/sample.md",
-        "---\ntype: concept\nstatus: stable\nverified_at: 2026-12-20T00:00:00Z\nupdated_at: 2026-12-25T00:00:00Z\nstale_after: 2020-01-01\n---\n\n# Sample\n\nBad [[WikiLink]] and [missing](../projects/none.md).\n",
+        "---\ntype: concept\nstatus: stable\nverified:\n  - {by: human:test, at: 2026-12-20T00:00:00Z}\nupdated_at: 2026-12-25T00:00:00Z\nstale_after: 2020-01-01\n---\n\n# Sample\n\nBad [[WikiLink]] and [missing](../projects/none.md).\n",
     )
     home.refuses("reserved index.md / log.md must not declare `type:`", "check")
 
@@ -719,13 +719,47 @@ def check_enforces_okf_frontmatter_relative_links_and_trust_expiry(home):
     home.write("wiki/log.md", "# Log\n")
     home.write(
         "wiki/concepts/sample.md",
-        "---\ntype: concept\nstatus: stable\nverified_at: 2026-12-20T00:00:00Z\nupdated_at: 2026-12-25T00:00:00Z\nstale_after: 2020-01-01\n---\n\n# Sample\n\nValid link to [Wiki](../index.md).\n",
+        "---\ntype: concept\nstatus: stable\nverified:\n  - {by: human:test, at: 2026-12-20T00:00:00Z}\nupdated_at: 2026-12-25T00:00:00Z\nstale_after: 2020-01-01\n---\n\n# Sample\n\nValid link to [Wiki](../index.md).\n",
     )
     out = home.prints("check")
     includes(out, "changed since verified")
     includes(out, "stale since 2020-01-01")
     includes(out, "0 errors, 2 warnings")
     home.refuses("0 errors, 2 warnings", "check", "--strict")
+
+
+@case
+def check_reports_invalid_yaml_duplicate_keys_and_old_trust_keys(home):
+    home.write("wiki/index.md", "---\nokf_version: \"0.3\"\ntitle: Wiki\n---\n\n# Wiki\n")
+    home.write(
+        "wiki/concepts/colon.md",
+        "---\ntype: concept\ndescription: Fleet repository: host layout\n---\n\n# Colon\n",
+    )
+    home.write(
+        "wiki/concepts/duplicate.md",
+        "---\ntype: concept\nstatus: draft\nstatus: stable\n---\n\n# Duplicate\n",
+    )
+    home.write(
+        "wiki/user.md",
+        "---\ntype: profile\nstatus: stable\nverified_at: 2026-12-29T15:30:00Z\nverified_by: human:sol\ntrust: human-reviewed\n---\n\n# User\n",
+    )
+    ran = home.run("check")
+    equal((ran.code, ran.out), (1, ""))
+    includes(ran.err, "concepts/colon.md:3: error: invalid YAML frontmatter")
+    includes(ran.err, "concepts/duplicate.md:4: error: invalid YAML frontmatter: duplicated key")
+    includes(
+        ran.err,
+        "user.md:4: error: `verified_at` is not an OKF v0.3 field; replace it with `verified:",
+    )
+    includes(
+        ran.err,
+        "user.md:5: error: `verified_by` is not an OKF v0.3 field; replace it with `verified:",
+    )
+    includes(
+        ran.err,
+        "user.md:6: error: `trust` is not an OKF v0.3 field; replace it with `verified:",
+    )
+    includes(ran.err, "5 errors, 0 warnings")
 
 
 @case

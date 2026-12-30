@@ -83,10 +83,13 @@ An `undo` event cancels the matching `(card_id, target_ts)` review event before 
 
 ### OKF v0.3 validation (`nota check`)
 
+- Frontmatter must be valid YAML 1.2, including unique keys; invalid frontmatter is reported as an error with the file and line.
 - Every non-reserved `.md` file must begin with YAML frontmatter containing a non-empty `type:` field.
 - Reserved `index.md`, subdirectory `index.md`, and `log.md` must not declare `type:`; root `index.md` must declare `okf_version: "0.3"`.
 - Internal links must be standard relative Markdown links pointing to existing files inside the vault; `[[wikilinks]]` and leading-`/` internal links are rejected.
-- Trust expiry (`updated_at` / `generated.at` newer than `verified_at`), `stale_after` dates before today, and deprecated pages without `superseded_by` are reported as warnings (or errors under `--strict`).
+- Reviews use OKF's `verified` list of `{by, at}` events (a single mapping is accepted). An event is current when its `at` is at or after `generated.at` (or when `generated` is absent); Nota also compares `updated_at`. Events missing `by` or `at` are ignored with a warning.
+- The old `verified_at`, `verified_by`, and `trust` keys are errors; replace them with `verified`.
+- Trust expiry (a verified page with no current event), `stale_after` dates before today, and deprecated pages without `superseded_by` are reported as warnings (or errors under `--strict`).
 - Rendered `daily/` and `entities/glossary.md` pages stamp `generated.by` with the active harness and model type (for example `omp/deepseek-v4.1-flash`), reusing the newest local session transcript when a render has no live session, such as the periodic timer.
 
 ## Harness contract
