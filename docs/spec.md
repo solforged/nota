@@ -5,7 +5,7 @@ Memory for one person and the agents they work with, stored in one Obsidian-Sync
 It combines three layers in one binary:
 
 1. **Append-only structured logs (OptMem pattern):** local names (`nota name`), high-signal milestones (`nota log`), facts learned about the user (`nota fact`), explicit saved items (`nota save`), and FSRS-4.5 flash cards (`nota card`, `nota review`).
-2. **Cross-host scrubbed digests & deterministic daily views:** periodic `nota digest` extracts compact user/assistant conversational text across `omp`, Claude Code, and Antigravity; `nota render` deterministically builds `daily/YYYY-MM-DD.md`, `entities/glossary.md`, and `index.md` maps.
+2. **Cross-host scrubbed digests & deterministic daily views:** periodic `nota digest` extracts compact user/assistant conversational text across `omp`, Pi, Claude Code, and Antigravity; `nota render` deterministically builds `daily/YYYY-MM-DD.md`, `entities/glossary.md`, and `index.md` maps.
 3. **Compounding OKF v0.3 LLM wiki:** structured Markdown pages (`projects/`, `concepts/`, `entities/`, `investigations/`, `interests/`, `user.md`, `now.md`, `log.md`) validated by `nota check`, drafted by a single-host compiler (`amarna`), and curated via `/tend`.
 
 ## Storage

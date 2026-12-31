@@ -394,7 +394,7 @@ struct Session {
 }
 
 fn session() -> Option<Session> {
-    omp_session().or_else(|| {
+    pi_session().or_else(|| {
         // Hermes keeps no transcript file to point into, so its ID has to do.
         let id = env::var("HERMES_SESSION_ID")
             .ok()
@@ -406,7 +406,8 @@ fn session() -> Option<Session> {
     })
 }
 
-fn omp_session() -> Option<Session> {
+/// The session omp or Pi is running this command from; both set these variables.
+fn pi_session() -> Option<Session> {
     let id = env::var("PI_SESSION_ID").ok()?;
     let lines = std::fs::read(env::var("PI_SESSION_FILE").ok()?)
         .ok()?

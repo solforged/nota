@@ -142,6 +142,13 @@ class Home:
             lines(first, *messages),
         )
 
+    def pi(self, *messages, session="01a2bbbb-0002-77ad-af85-42108798920e", project="pi-mono"):
+        first = {"type": "session", "version": 3, "id": session, "cwd": f"/Users/x/src/{project}"}
+        return self.write(
+            f".pi/agent/sessions/--Users-x-src-{project}--/2026-12-22T02-13-04-480Z_{session}.jsonl",
+            lines(first, *messages),
+        )
+
     def claude(self, *entries, session="7c42cbd8-2338-438b-a803-dfa58cf80ffb"):
         return self.write(f".claude/projects/-x/{session}.jsonl", lines(*entries))
 
@@ -466,6 +473,7 @@ def rules_and_harness_wrapping(home):
 @case
 def search_covers_all_harnesses_notes_names_saves_and_cards(home):
     home.omp(said("user", "05:00:00", "zebra omp"))
+    home.pi(said("user", "04:00:00", "zebra pi"))
     home.claude(
         {
             "type": "user",
@@ -491,13 +499,47 @@ def search_covers_all_harnesses_notes_names_saves_and_cards(home):
         card("c-0001", "What is a zebra?", "Striped equid"),
     )
     out = home.prints("find", "zebra")
-    includes(out, "nota find: 4 matches in 4 places\n")
+    includes(out, "nota find: 5 matches in 5 places\n")
+    includes(out, "01a2bbbb-0002:2  2026-12-21  pi-mono  you\n    zebra pi\n")
     includes(out, "- ZebraTool: A zebra tool.\n")
     includes(out, "s-0001  2026-12-22  saved: Read about zebra\n")
     includes(out, "c-0001  2026-12-22  card: What is a zebra?\n")
     includes(out, f"{note}:3  2026-12-19  wiki  note\n    A zebra note\n")
     equal("zebra data" in out, False)
     equal("zebra hidden" in out, False)
+
+
+@case
+def pi_sessions_are_told_apart_from_omps(home):
+    home.log(name("Tern", "x"))
+    omp = home.omp(
+        {"type": "model_change", "model": "a/omp-model"},
+        said("user", "02:20:00", "omp chat"),
+        said("assistant", "02:21:00", "ok"),
+    )
+    pi = home.pi(
+        {"type": "model_change", "provider": "b", "modelId": "pi-model"},
+        said("user", "02:20:00", "pi chat"),
+        said("assistant", "02:21:00", "ok"),
+    )
+
+    glossary = home.root / "wiki/entities/glossary.md"
+    # Both set the same variables, and either can have started the other.
+    for by, env in (
+        ("pi/pi-model", {"PI_SESSION_ID": "x", "PI_SESSION_FILE": str(pi)}),
+        (
+            "omp/omp-model",
+            {"PI_SESSION_ID": "x", "PI_SESSION_FILE": str(omp), "PI_CODING_AGENT": "true"},
+        ),
+        ("pi/pi-model", {"PI_SESSION_ID": "x", "PI_CODING_AGENT": "true"}),
+    ):
+        home.prints("render", **env)
+        includes(glossary.read_text(), f"by: {by}\n")
+
+    home.prints("digest", "--state", str(home.root / "digest.json"), "--min-age-secs", "0")
+    (digests,) = (home.root / "wiki/data/digest").iterdir()
+    entries = [json.loads(line) for line in digests.read_text().splitlines()]
+    equal(sorted((e["harness"], e["turns"][0]["text"]) for e in entries), [("omp", "omp chat"), ("pi", "pi chat")])
 
 
 @case

@@ -40,6 +40,7 @@ pub fn short_id(id: &str) -> &str {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Omp,
+    Pi,
     Claude,
     Antigravity,
     /// Plain Markdown notes inside the vault, one line at a time.
@@ -50,6 +51,7 @@ impl Format {
     pub fn label(self) -> &'static str {
         match self {
             Format::Omp => "omp",
+            Format::Pi => "pi",
             Format::Claude => "claude",
             Format::Antigravity => "antigravity",
             Format::Note => "note",
@@ -168,17 +170,18 @@ impl Places {
     /// Subagents' own transcripts are left out; what they reported is in their parent's.
     fn sessions(&self) -> Vec<Source> {
         let mut out = Vec::new();
-        for path in children(&self.home.join(".omp/agent/sessions"))
-            .flat_map(|dir| children(&dir).collect::<Vec<_>>())
-        {
-            if is_jsonl(&path) {
-                let name = stem(&path);
-                let id = name.rsplit('_').next().unwrap_or(&name).to_string();
-                out.push(Source {
-                    format: Format::Omp,
-                    path,
-                    id,
-                });
+        for (dir, format) in [
+            (".omp/agent/sessions", Format::Omp),
+            (".pi/agent/sessions", Format::Pi),
+        ] {
+            for path in
+                children(&self.home.join(dir)).flat_map(|dir| children(&dir).collect::<Vec<_>>())
+            {
+                if is_jsonl(&path) {
+                    let name = stem(&path);
+                    let id = name.rsplit('_').next().unwrap_or(&name).to_string();
+                    out.push(Source { format, path, id });
+                }
             }
         }
         for path in children(&self.home.join(".claude/projects"))
@@ -623,7 +626,7 @@ fn project_of(format: Format, text: &[u8]) -> String {
     match format {
         Format::Note => "wiki".into(),
         Format::Antigravity => "antigravity".into(),
-        Format::Omp | Format::Claude => text
+        Format::Omp | Format::Pi | Format::Claude => text
             .windows(KEY.len())
             .position(|window| window == KEY)
             .map(|at| &text[at + KEY.len()..])
@@ -674,7 +677,7 @@ fn message(format: Format, line: &[u8]) -> Option<Message> {
     let entry: Value = serde_json::from_slice(line).ok()?;
     let time = |key: &str| entry[key].as_str().and_then(|text| text.parse().ok());
     let (at, parts) = match format {
-        Format::Omp => {
+        Format::Omp | Format::Pi => {
             let said = &entry["message"];
             let who = match said["role"].as_str()? {
                 "user" => Who::You,
@@ -768,7 +771,12 @@ pub fn current_generator(places: &Places) -> Option<String> {
         || env::var_os("PI_SESSION_ID").is_some_and(|value| !value.is_empty())
         || env::var_os("OMPCODE").is_some()
     {
-        Some(Format::Omp)
+        // Pi and omp name their sessions with the same variables.
+        let is_pi = match &session_file {
+            Some(path) => path.starts_with(places.home.join(".pi")),
+            None => env::var_os("PI_CODING_AGENT").is_some(),
+        };
+        Some(if is_pi { Format::Pi } else { Format::Omp })
     } else if env::var_os("CLAUDECODE").is_some() {
         Some(Format::Claude)
     } else {
@@ -813,11 +821,16 @@ fn session_model(path: &Path, format: Format) -> Option<String> {
     let mut assistant = None;
     for line in text.lines() {
         match format {
-            Format::Omp => {
+            Format::Omp | Format::Pi => {
+                let key = if format == Format::Pi {
+                    "modelId"
+                } else {
+                    "model"
+                };
                 if line.contains("model_change") {
                     if let Ok(value) = serde_json::from_str::<Value>(line)
                         && value["type"] == "model_change"
-                        && let Some(model) = value["model"].as_str().and_then(model_type)
+                        && let Some(model) = value[key].as_str().and_then(model_type)
                     {
                         changed = Some(model);
                     }
