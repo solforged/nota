@@ -1,31 +1,50 @@
 //! OKF v0.3 frontmatter parsing, structural validation, deterministic Markdown
-//! rendering (`daily/`, `entities/glossary.md`, `index.md`), and thin/rich wake
-//! context assembly.
+//! rendering (`glossary.md`, `daily/`, `notes/index.md`, and bounded root
+//! `index.md`), directed-reachability analysis, and thin/rich wake context.
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, Result};
-use jiff::{Timestamp, civil::Date, tz::TimeZone};
+use anyhow::{Context, Result, bail};
+use jiff::{SignedDuration, Timestamp, civil::Date, tz::TimeZone};
 use saphyr::{AnnotatedMapping, AnnotatedSequence, LoadableYamlNode, MarkedYaml, Scalar, YamlData};
 
 use crate::store::{Entries, Entry, Log, Name};
 
-pub const CONCEPT_DIRS: &[(&str, &str)] = &[
-    ("projects", "Projects"),
-    ("concepts", "Concepts"),
-    ("entities", "Entities"),
-    ("investigations", "Investigations"),
-    ("interests", "Interests"),
+pub const NOTES_DIR: &str = "notes";
+const LEGACY_DIRS: &[&str] = &[
+    "projects",
+    "concepts",
+    "entities",
+    "investigations",
+    "interests",
 ];
+const CANONICAL_TYPES: &[&str] = &[
+    "map",
+    "project",
+    "investigation",
+    "claim",
+    "debate",
+    "reference",
+    "concept",
+    "entity",
+    "profile",
+    "daily",
+    "status",
+];
+const ENTRY_TYPES: &[&str] = &["map", "project", "investigation"];
+const EMERGENT_HUB_MIN_BACKLINKS: usize = 4;
+const EMERGENT_CLUSTER_MIN_BACKLINKS: usize = 2;
+const MAX_EMERGENT_HUBS: usize = 5;
+const MAX_ROOT_TAGS: usize = 30;
+const MAX_BULLET_ENTRIES: usize = 12;
 
 const USER_SNAPSHOT_MAX: usize = 1_200;
 const NOW_MAX: usize = 1_500;
-const INDEX_MAX: usize = 3_000;
+const INDEX_MAX: usize = 4_500;
 const DAILY_RICH_MAX: usize = 2_500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,7 +55,7 @@ pub enum DocStatus {
 }
 
 impl DocStatus {
-    fn parse(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s {
             "draft" => Some(DocStatus::Draft),
             "stable" => Some(DocStatus::Stable),
@@ -74,6 +93,7 @@ pub struct Frontmatter {
     pub status: Option<DocStatus>,
     pub status_raw: Option<String>,
     pub description: Option<String>,
+    pub tags: Vec<String>,
     pub aliases: Vec<String>,
     pub sources: Vec<String>,
     pub generated_by: Option<String>,
@@ -251,6 +271,7 @@ fn parse_frontmatter_yaml(yaml: &str) -> std::result::Result<Frontmatter, Frontm
                 }
             }
             "description" => fm.description = yaml_scalar(value_node),
+            "tags" => fm.tags = yaml_string_list(value_node),
             "aliases" => fm.aliases = yaml_string_list(value_node),
             "sources" => fm.sources = yaml_string_list(value_node),
             "generated" => {
@@ -665,6 +686,125 @@ fn is_daily_path(rel: &Path) -> bool {
     rel.starts_with("daily") && rel != Path::new("daily/index.md")
 }
 
+fn is_note_path(rel: &Path) -> bool {
+    rel.starts_with(NOTES_DIR) && rel != Path::new("notes/index.md")
+}
+
+fn legacy_dir_of(rel: &Path) -> Option<&'static str> {
+    let first = rel.components().next()?.as_os_str().to_str()?;
+    LEGACY_DIRS.iter().copied().find(|&dir| dir == first)
+}
+
+fn is_valid_tag(tag: &str) -> bool {
+    if tag.is_empty() {
+        return false;
+    }
+    let bytes = tag.as_bytes();
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+        return false;
+    }
+    let mut prev_hyphen = false;
+    for &b in bytes {
+        if b == b'-' {
+            if prev_hyphen {
+                return false;
+            }
+            prev_hyphen = true;
+        } else if b.is_ascii_lowercase() || b.is_ascii_digit() {
+            prev_hyphen = false;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn first_h1(body: &str) -> Option<String> {
+    let mut fence: Option<(char, usize)> = None;
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if let Some((fch, flen)) = fence {
+            let run = trimmed.chars().take_while(|&c| c == fch).count();
+            if run >= flen && trimmed[run..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(first) = trimmed.chars().next()
+            && (first == '`' || first == '~')
+        {
+            let run = trimmed.chars().take_while(|&c| c == first).count();
+            if run >= 3 {
+                fence = Some((first, run));
+                continue;
+            }
+        }
+        if let Some(h1) = line.strip_prefix("# ") {
+            let t = h1.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = true;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// Generates a collision-free UTC Denote timestamp (`YYYYMMDDTHHMMSS`), or a
+/// full filename (`YYYYMMDDTHHMMSS--<slug>.md`) when `slug` is provided.
+pub fn next_denote_id(vault: &Path, now: Timestamp, slug: Option<&str>) -> Result<String> {
+    let mut existing = BTreeSet::new();
+    let notes_dir = vault.join(NOTES_DIR);
+    if let Ok(entries) = fs::read_dir(&notes_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.len() >= 15 && s.as_bytes()[8] == b'T' {
+                existing.insert(s[..15].to_string());
+            }
+        }
+    }
+    let mut ts = now;
+    let id = loop {
+        let candidate = ts
+            .to_zoned_datetime(TimeZone::UTC)
+            .strftime("%Y%m%dT%H%M%S")
+            .to_string();
+        if !existing.contains(&candidate) {
+            break candidate;
+        }
+        ts = ts
+            .checked_add(SignedDuration::from_secs(1))
+            .context("advancing denote timestamp")?;
+    };
+    if let Some(raw_slug) = slug {
+        let clean = sanitize_slug(raw_slug);
+        if clean.is_empty() {
+            bail!("slug `{raw_slug}` has no ASCII letters or digits");
+        }
+        Ok(format!("{id}--{clean}.md"))
+    } else {
+        Ok(id)
+    }
+}
+
 /// Validates OKF v0.3 frontmatter, strict relative links (forbidding `[[wikilinks]]`),
 /// broken internal links, trust expiry (`verified`), and `stale_after`.
 pub fn check_vault(vault: &Path, today: Date) -> Result<CheckReport> {
@@ -696,7 +836,19 @@ pub fn check_vault(vault: &Path, today: Date) -> Result<CheckReport> {
 
         let reserved = is_reserved_path(rel);
         let daily = is_daily_path(rel);
+        let note = is_note_path(rel);
         let parent_rel = rel.parent().unwrap_or(Path::new(""));
+
+        if let Some(legacy_dir) = legacy_dir_of(rel) {
+            report.issues.push(Issue {
+                path: rel_str.clone(),
+                line: 1,
+                severity: Severity::Warning,
+                message: format!(
+                    "legacy folder `{legacy_dir}/`; move pages into flat `notes/` (or root `glossary.md`)"
+                ),
+            });
+        }
 
         if let Some(fm) = &parsed.frontmatter {
             for note in &fm.issues {
@@ -774,6 +926,53 @@ pub fn check_vault(vault: &Path, today: Date) -> Result<CheckReport> {
                     severity: Severity::Error,
                     message: "missing required non-empty `type:` field in frontmatter".into(),
                 });
+            }
+
+            if note {
+                match fm.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                    None => {
+                        report.issues.push(Issue {
+                            path: rel_str.clone(),
+                            line: 1,
+                            severity: Severity::Warning,
+                            message: "note in `notes/` is missing YAML `title:` (needed by Obsidian Bases)".into(),
+                        });
+                    }
+                    Some(yaml_title) => {
+                        if let Some(h1) = first_h1(parsed.body)
+                            && h1 != yaml_title
+                        {
+                            report.issues.push(Issue {
+                                path: rel_str.clone(),
+                                line: 1,
+                                severity: Severity::Warning,
+                                message: format!(
+                                    "YAML `title:` (`{yaml_title}`) does not match `# ` heading (`{h1}`)"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+
+            for tag in &fm.tags {
+                if !is_valid_tag(tag) {
+                    report.issues.push(Issue {
+                        path: rel_str.clone(),
+                        line: 1,
+                        severity: Severity::Warning,
+                        message: format!(
+                            "tag `{tag}` should be lowercase kebab-case (e.g. `my-tag`)"
+                        ),
+                    });
+                } else if CANONICAL_TYPES.contains(&tag.as_str()) {
+                    report.issues.push(Issue {
+                        path: rel_str.clone(),
+                        line: 1,
+                        severity: Severity::Warning,
+                        message: format!("tag `{tag}` duplicates canonical `type:` vocabulary"),
+                    });
+                }
             }
 
             if let Some(raw_status) = &fm.status_raw
@@ -1138,13 +1337,8 @@ fn page_title(fm: Option<&Frontmatter>, body: &str, fallback: Option<&OsStr>) ->
     {
         return title.to_string();
     }
-    for line in body.lines() {
-        if let Some(h1) = line.strip_prefix("# ") {
-            let t = h1.trim();
-            if !t.is_empty() {
-                return t.to_string();
-            }
-        }
+    if let Some(h1) = first_h1(body) {
+        return h1;
     }
     fallback.unwrap_or_default().to_string_lossy().into_owned()
 }
@@ -1164,6 +1358,64 @@ struct PageMeta {
     status: Option<DocStatus>,
     description: Option<String>,
     activity_day: Option<Date>,
+}
+
+#[derive(Clone, Debug)]
+struct NoteInfo {
+    rel: PathBuf,
+    title: String,
+    doc_type: Option<String>,
+    status: Option<DocStatus>,
+    tags: Vec<String>,
+    description: Option<String>,
+    aliases: Vec<String>,
+    superseded_by: Option<String>,
+    body: String,
+    out_links: BTreeSet<PathBuf>,
+    in_links: BTreeSet<PathBuf>,
+    mapped: bool,
+}
+
+impl NoteInfo {
+    fn is_live(&self) -> bool {
+        self.status != Some(DocStatus::Deprecated)
+    }
+
+    fn is_entry_point(&self) -> bool {
+        self.is_live()
+            && self
+                .doc_type
+                .as_deref()
+                .is_some_and(|t| ENTRY_TYPES.contains(&t))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NoteFilter {
+    pub words: Vec<String>,
+    pub tags: Vec<String>,
+    pub doc_type: Option<String>,
+    pub status: Option<DocStatus>,
+    pub unmapped_only: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct NoteMatch {
+    pub rel: PathBuf,
+    pub title: String,
+    pub doc_type: Option<String>,
+    pub status: Option<DocStatus>,
+    pub tags: Vec<String>,
+    pub in_degree: usize,
+    pub out_degree: usize,
+    pub mapped: bool,
+}
+
+struct NoteGraph {
+    notes: Vec<NoteInfo>,
+    unmapped: Vec<usize>,
+    emergent_hubs: Vec<usize>,
+    tag_counts: Vec<(String, usize)>,
 }
 
 fn scan_concept_pages(vault: &Path) -> Result<Vec<PageMeta>> {
@@ -1192,89 +1444,301 @@ fn scan_concept_pages(vault: &Path) -> Result<Vec<PageMeta>> {
     Ok(pages)
 }
 
-/// One line of an index map: a page, or a nested folder collapsed to its
-/// `index.md`.
-struct IndexEntry<'a> {
-    rel: Cow<'a, Path>,
-    title: Cow<'a, str>,
-    /// Everything after the link.
-    suffix: String,
-}
+fn analyze_notes(vault: &Path) -> Result<NoteGraph> {
+    let mut notes = Vec::new();
+    let mut index_by_rel: BTreeMap<PathBuf, usize> = BTreeMap::new();
 
-fn index_suffix(note: &str, description: Option<&str>) -> String {
-    match description {
-        Some(description) => format!("{note} — {}", escape_inline(description)),
-        None => note.to_string(),
-    }
-}
-
-/// Splits the pages under concept directory `dir` into index map lines and
-/// deprecated pages, each sorted by title. A direct subfolder with its own
-/// hand-written `index.md` becomes one line linking to it, which counts the pages
-/// below that aren't deprecated; none of those pages is listed.
-fn index_entries<'a>(
-    vault: &Path,
-    dir: &str,
-    pages: &'a [PageMeta],
-) -> Result<(Vec<IndexEntry<'a>>, Vec<&'a PageMeta>)> {
-    let mut entries = Vec::new();
-    let mut deprecated = Vec::new();
-    // Direct subfolders, with a live page count for those that have an `index.md`.
-    let mut folders: BTreeMap<&OsStr, Option<usize>> = BTreeMap::new();
-    for page in pages {
-        let Ok(inside) = page.rel.strip_prefix(dir) else {
-            continue;
-        };
-        let live = page.status != Some(DocStatus::Deprecated);
-        let mut parts = inside.iter();
-        if let (Some(folder), Some(_)) = (parts.next(), parts.next()) {
-            let count = folders.entry(folder).or_insert_with(|| {
-                let index = vault.join(dir).join(folder).join("index.md");
-                index.is_file().then_some(0)
-            });
-            if let Some(count) = count {
-                *count += usize::from(live);
-                continue;
-            }
-        }
-        if !live {
-            deprecated.push(page);
+    for path in collect_markdown_files(vault) {
+        let rel = path.strip_prefix(vault).unwrap_or(&path).to_path_buf();
+        if !is_note_path(&rel) {
             continue;
         }
-        let draft = if page.status == Some(DocStatus::Draft) {
-            " (`draft`)"
-        } else {
-            ""
-        };
-        entries.push(IndexEntry {
-            rel: Cow::Borrowed(page.rel.as_path()),
-            title: Cow::Borrowed(page.title.as_str()),
-            suffix: index_suffix(draft, page.description.as_deref()),
-        });
-    }
-    for (folder, count) in folders {
-        let Some(count) = count else {
-            continue;
-        };
-        let rel = Path::new(dir).join(folder).join("index.md");
-        let path = vault.join(&rel);
         let text =
             fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
         let (frontmatter, body) = split_page(&text);
         let fm = frontmatter.as_ref();
-        let plural = if count == 1 { "" } else { "s" };
-        entries.push(IndexEntry {
-            rel: Cow::Owned(rel),
-            title: Cow::Owned(page_title(fm, body, Some(folder))),
-            suffix: index_suffix(
-                &format!(" ({count} page{plural})"),
-                fm.and_then(|f| f.description.as_deref()),
-            ),
+        let idx = notes.len();
+        index_by_rel.insert(rel.clone(), idx);
+        notes.push(NoteInfo {
+            title: page_title(fm, body, rel.file_stem()),
+            doc_type: fm.and_then(|f| f.doc_type.clone()),
+            status: fm.and_then(|f| f.status),
+            tags: fm.map(|f| f.tags.clone()).unwrap_or_default(),
+            description: fm.and_then(|f| f.description.clone()),
+            aliases: fm.map(|f| f.aliases.clone()).unwrap_or_default(),
+            superseded_by: fm.and_then(|f| f.superseded_by.clone()),
+            body: body.to_string(),
+            out_links: BTreeSet::new(),
+            in_links: BTreeSet::new(),
+            mapped: false,
+            rel,
         });
     }
-    entries.sort_by_key(|e| e.title.to_lowercase());
-    deprecated.sort_by_key(|p| p.title.to_lowercase());
-    Ok((entries, deprecated))
+
+    // Build directed link graph among live notes inside `notes/`.
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    for (idx, note) in notes.iter().enumerate() {
+        if !note.is_live() {
+            continue;
+        }
+        let parent_rel = note.rel.parent().unwrap_or(Path::new(""));
+        for found in extract_links(&note.body, 1) {
+            let FoundLink::Markdown { target, .. } = found else {
+                continue;
+            };
+            let Some(path_part) = clean_link_target(&target) else {
+                continue;
+            };
+            if path_part.starts_with('/') {
+                continue;
+            }
+            let Some(resolved) = normalize_relative(parent_rel, &path_part) else {
+                continue;
+            };
+            if let Some(&dst) = index_by_rel.get(&resolved)
+                && dst != idx
+                && notes[dst].is_live()
+            {
+                edges.push((idx, dst));
+            }
+        }
+    }
+    for (src, dst) in edges {
+        let src_rel = notes[src].rel.clone();
+        let dst_rel = notes[dst].rel.clone();
+        notes[src].out_links.insert(dst_rel);
+        notes[dst].in_links.insert(src_rel);
+    }
+
+    // Directed BFS reachability from root entry points (map, project, investigation).
+    let mut queue = VecDeque::new();
+    for (idx, note) in notes.iter_mut().enumerate() {
+        if note.is_entry_point() {
+            note.mapped = true;
+            queue.push_back(idx);
+        }
+    }
+    while let Some(curr) = queue.pop_front() {
+        let targets: Vec<PathBuf> = notes[curr].out_links.iter().cloned().collect();
+        for target_rel in targets {
+            if let Some(&next) = index_by_rel.get(&target_rel)
+                && !notes[next].mapped
+                && notes[next].is_live()
+            {
+                notes[next].mapped = true;
+                queue.push_back(next);
+            }
+        }
+    }
+
+    let mut unmapped: Vec<usize> = notes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.is_live() && !n.mapped)
+        .map(|(i, _)| i)
+        .collect();
+    unmapped.sort_by_key(|&i| notes[i].title.to_lowercase());
+
+    // Emergent hubs: non-entry live notes with >= EMERGENT_HUB_MIN_BACKLINKS, plus
+    // the highest-in-degree (>= EMERGENT_CLUSTER_MIN_BACKLINKS) node in each unmapped
+    // undirected component of size >= 2.
+    let mut hub_set: BTreeSet<usize> = BTreeSet::new();
+    for (idx, note) in notes.iter().enumerate() {
+        if note.is_live()
+            && !note.is_entry_point()
+            && note.in_links.len() >= EMERGENT_HUB_MIN_BACKLINKS
+        {
+            hub_set.insert(idx);
+        }
+    }
+    let unmapped_set: BTreeSet<usize> = unmapped.iter().copied().collect();
+    let mut visited: BTreeSet<usize> = BTreeSet::new();
+    for &start in &unmapped {
+        if !visited.insert(start) {
+            continue;
+        }
+        let mut comp = vec![start];
+        let mut q = VecDeque::from([start]);
+        while let Some(u) = q.pop_front() {
+            let neighbors = notes[u].out_links.iter().chain(notes[u].in_links.iter());
+            for rel in neighbors {
+                if let Some(&v) = index_by_rel.get(rel)
+                    && unmapped_set.contains(&v)
+                    && visited.insert(v)
+                {
+                    comp.push(v);
+                    q.push_back(v);
+                }
+            }
+        }
+        if comp.len() >= 2 {
+            comp.sort_by(|&a, &b| {
+                notes[b]
+                    .in_links
+                    .len()
+                    .cmp(&notes[a].in_links.len())
+                    .then_with(|| {
+                        notes[a]
+                            .title
+                            .to_lowercase()
+                            .cmp(&notes[b].title.to_lowercase())
+                    })
+            });
+            let top = comp[0];
+            if notes[top].in_links.len() >= EMERGENT_CLUSTER_MIN_BACKLINKS {
+                hub_set.insert(top);
+            }
+        }
+    }
+    let mut emergent_hubs: Vec<usize> = hub_set.into_iter().collect();
+    emergent_hubs.sort_by(|&a, &b| {
+        notes[b]
+            .in_links
+            .len()
+            .cmp(&notes[a].in_links.len())
+            .then_with(|| {
+                notes[a]
+                    .title
+                    .to_lowercase()
+                    .cmp(&notes[b].title.to_lowercase())
+            })
+    });
+    emergent_hubs.truncate(MAX_EMERGENT_HUBS);
+
+    // Tag atlas across live notes.
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for note in notes.iter().filter(|n| n.is_live()) {
+        let mut seen = BTreeSet::new();
+        for tag in &note.tags {
+            if seen.insert(tag.as_str()) {
+                *counts.entry(tag.clone()).or_default() += 1;
+            }
+        }
+    }
+    let mut tag_counts: Vec<(String, usize)> = counts.into_iter().collect();
+    tag_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    Ok(NoteGraph {
+        notes,
+        unmapped,
+        emergent_hubs,
+        tag_counts,
+    })
+}
+
+/// Queries notes inside `notes/` using YAML tags, type, status, reachability, and
+/// full-text word matching.
+pub fn query_notes(vault: &Path, filter: &NoteFilter) -> Result<Vec<NoteMatch>> {
+    let graph = analyze_notes(vault)?;
+    let include_deprecated = filter.status == Some(DocStatus::Deprecated);
+    let words_lower: Vec<String> = filter.words.iter().map(|w| w.to_lowercase()).collect();
+
+    let mut matches: Vec<NoteMatch> = graph
+        .notes
+        .iter()
+        .filter(|note| include_deprecated || note.is_live())
+        .filter(|note| {
+            if filter.unmapped_only && note.mapped {
+                return false;
+            }
+            if let Some(want_status) = filter.status
+                && note.status != Some(want_status)
+            {
+                return false;
+            }
+            if let Some(want_type) = &filter.doc_type
+                && !note
+                    .doc_type
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case(want_type))
+            {
+                return false;
+            }
+            for want_tag in &filter.tags {
+                if !note.tags.iter().any(|t| t.eq_ignore_ascii_case(want_tag)) {
+                    return false;
+                }
+            }
+            if !words_lower.is_empty() {
+                let haystack = format!(
+                    "{}\n{}\n{}\n{}\n{}\n{}",
+                    note.rel.display(),
+                    note.title,
+                    note.description.as_deref().unwrap_or(""),
+                    note.tags.join(" "),
+                    note.aliases.join(" "),
+                    note.body,
+                )
+                .to_lowercase();
+                if !words_lower.iter().all(|w| haystack.contains(w)) {
+                    return false;
+                }
+            }
+            true
+        })
+        .map(|note| NoteMatch {
+            rel: note.rel.clone(),
+            title: note.title.clone(),
+            doc_type: note.doc_type.clone(),
+            status: note.status,
+            tags: note.tags.clone(),
+            in_degree: note.in_links.len(),
+            out_degree: note.out_links.len(),
+            mapped: note.mapped,
+        })
+        .collect();
+
+    matches.sort_by_key(|m| m.title.to_lowercase());
+    Ok(matches)
+}
+
+fn note_type_bucket(doc_type: Option<&str>) -> (&'static str, usize) {
+    match doc_type.unwrap_or("") {
+        "map" => ("Maps", 0),
+        "project" => ("Projects", 1),
+        "investigation" => ("Investigations", 2),
+        "debate" => ("Debates", 3),
+        "claim" => ("Claims", 4),
+        "reference" => ("References", 5),
+        "concept" => ("Concepts", 6),
+        _ => ("Other", 7),
+    }
+}
+
+fn format_inline_tags(tags: &[String]) -> String {
+    if tags.is_empty() {
+        return String::new();
+    }
+    let joined = tags
+        .iter()
+        .map(|t| code_span(t))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(" [{joined}]")
+}
+
+fn write_compact_entries(out: &mut String, heading: &str, items: &[&NoteInfo]) {
+    if items.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "## {heading} ({})\n", items.len());
+    if items.len() <= MAX_BULLET_ENTRIES {
+        for note in items {
+            let link = link_destination(&note.rel.to_string_lossy());
+            let _ = writeln!(out, "- [{}]({link})", escape_inline(&note.title));
+        }
+    } else {
+        let joined = items
+            .iter()
+            .map(|note| {
+                let link = link_destination(&note.rel.to_string_lossy());
+                format!("[{}]({link})", escape_inline(&note.title))
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let _ = writeln!(out, "- {joined}");
+    }
+    out.push('\n');
 }
 
 fn generated_block(generator: Option<&str>) -> String {
@@ -1338,8 +1802,9 @@ fn stamp_generated_by(doc: String, by: Option<&str>) -> String {
     out
 }
 
-/// Deterministically renders `entities/glossary.md`, `daily/YYYY-MM-DD.md`,
-/// subdirectory `index.md` files, and root `index.md`.
+/// Deterministically renders root `glossary.md`, `daily/YYYY-MM-DD.md`,
+/// off-wake `notes/index.md`, `daily/index.md`, and the bounded altitude-based
+/// root `index.md`.
 pub fn render_vault(
     vault: &Path,
     entries: &Entries,
@@ -1348,10 +1813,10 @@ pub fn render_vault(
     let mut report = RenderReport::default();
     let tz = TimeZone::system();
 
-    // 1. Render `entities/glossary.md` from active `nota name` entries.
+    // 1. Render root `glossary.md` from active `nota name` entries.
     let mut names: Vec<(&Entry, &Name)> = entries.names().collect();
     names.sort_by_key(|(entry, _)| entry.id.to_lowercase());
-    let glossary_path = vault.join("entities/glossary.md");
+    let glossary_path = vault.join("glossary.md");
     if !names.is_empty() || glossary_path.exists() {
         let mut inner = String::new();
         if names.is_empty() {
@@ -1372,7 +1837,7 @@ pub fn render_vault(
                 let see = name
                     .see
                     .as_deref()
-                    .map(|s| format!(" ({})", format_see(vault, Path::new("entities"), s)))
+                    .map(|s| format!(" ({})", format_see(vault, Path::new(""), s)))
                     .unwrap_or_default();
                 let _ = writeln!(
                     inner,
@@ -1387,6 +1852,7 @@ pub fn render_vault(
         let default_doc = format!(
             "\
 ---
+title: Glossary
 type: entity
 status: stable
 description: Canonical local names, hosts, repositories, and cross-project terms.
@@ -1403,7 +1869,7 @@ description: Canonical local names, hosts, repositories, and cross-project terms
         write_if_changed(&glossary_path, &rendered, &mut report)?;
     }
 
-    // 2. Render `daily/YYYY-MM-DD.md` from `nota log` + OKF concept page updates.
+    // 2. Render `daily/YYYY-MM-DD.md` from `nota log` + OKF page updates.
     let concept_pages = scan_concept_pages(vault)?;
     let mut logs_by_day: BTreeMap<Date, Vec<(&Entry, &Log)>> = BTreeMap::new();
     for (entry, log) in entries.logs() {
@@ -1415,7 +1881,8 @@ description: Canonical local names, hosts, repositories, and cross-project terms
 
     let mut updates_by_day: BTreeMap<Date, Vec<&PageMeta>> = BTreeMap::new();
     for page in &concept_pages {
-        if page.rel == Path::new("entities/glossary.md")
+        if page.rel == Path::new("glossary.md")
+            || page.rel == Path::new("entities/glossary.md")
             || page.rel == Path::new("user.md")
             || page.rel == Path::new("now.md")
         {
@@ -1506,49 +1973,109 @@ description: Activity log and wiki updates for {d}.
         write_if_changed(&daily_path, &rendered, &mut report)?;
     }
 
-    // 3. Render subdirectory `index.md` files for populated OKF concept dirs and `daily/`.
-    let mut category_summaries: Vec<(&str, &str, Vec<IndexEntry>)> = Vec::new();
-    for &(dir, heading) in CONCEPT_DIRS {
-        let (entries, deprecated) = index_entries(vault, dir, &concept_pages)?;
+    // 3. Analyze flat `notes/` graph and render off-wake `notes/index.md`.
+    let graph = analyze_notes(vault)?;
+    let live_notes_count = graph.notes.iter().filter(|n| n.is_live()).count();
+    let notes_index_path = vault.join("notes/index.md");
+    if !graph.notes.is_empty() || notes_index_path.exists() {
+        let mut buckets: BTreeMap<(usize, &'static str), Vec<&NoteInfo>> = BTreeMap::new();
+        let mut deprecated: Vec<&NoteInfo> = Vec::new();
+        for note in &graph.notes {
+            if !note.is_live() {
+                deprecated.push(note);
+                continue;
+            }
+            let (label, order) = note_type_bucket(note.doc_type.as_deref());
+            buckets.entry((order, label)).or_default().push(note);
+        }
+        deprecated.sort_by_key(|n| n.title.to_lowercase());
 
-        if !entries.is_empty() || !deprecated.is_empty() {
-            let mut inner = String::new();
-            for entry in &entries {
-                let link = link_destination(&relative_path(Path::new(dir), &entry.rel));
+        let mut inner = String::new();
+        for ((_, heading), mut items) in buckets {
+            items.sort_by_key(|n| n.title.to_lowercase());
+            let _ = writeln!(inner, "## {heading} ({})\n", items.len());
+            for note in items {
+                let link = link_destination(&relative_path(Path::new(NOTES_DIR), &note.rel));
+                let draft = if note.status == Some(DocStatus::Draft) {
+                    " (`draft`)"
+                } else {
+                    ""
+                };
+                let tags = format_inline_tags(&note.tags);
+                let desc = note
+                    .description
+                    .as_deref()
+                    .map(|d| format!(" — {}", escape_inline(d)))
+                    .unwrap_or_default();
                 let _ = writeln!(
                     inner,
-                    "- [{}]({link}){}",
-                    escape_inline(&entry.title),
-                    entry.suffix
+                    "- [{}]({link}){draft}{tags}{desc}",
+                    escape_inline(&note.title)
                 );
             }
-            if !deprecated.is_empty() {
-                inner.push_str("\n## Deprecated\n\n");
-                for page in &deprecated {
-                    let link = link_destination(&relative_path(Path::new(dir), &page.rel));
-                    let _ = writeln!(inner, "- [{}]({link})", escape_inline(&page.title));
-                }
+            inner.push('\n');
+        }
+
+        if !graph.unmapped.is_empty() {
+            let _ = writeln!(inner, "## Unmapped ({})\n", graph.unmapped.len());
+            for &idx in &graph.unmapped {
+                let note = &graph.notes[idx];
+                let link = link_destination(&relative_path(Path::new(NOTES_DIR), &note.rel));
+                let tags = format_inline_tags(&note.tags);
+                let backlinks = note.in_links.len();
+                let _ = writeln!(
+                    inner,
+                    "- [{}]({link}) (`in:{backlinks}`){tags}",
+                    escape_inline(&note.title)
+                );
             }
-            let sub_index = vault.join(dir).join("index.md");
-            let existing = fs::read_to_string(&sub_index).ok();
-            let default_doc = format!(
-                "\
+            inner.push('\n');
+        }
+
+        if !graph.tag_counts.is_empty() {
+            inner.push_str("## Tag index\n\n");
+            let joined = graph
+                .tag_counts
+                .iter()
+                .map(|(tag, count)| format!("{} ({count})", code_span(tag)))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let _ = writeln!(inner, "{joined}\n");
+        }
+
+        if !deprecated.is_empty() {
+            let _ = writeln!(inner, "## Deprecated ({})\n", deprecated.len());
+            for note in deprecated {
+                let link = link_destination(&relative_path(Path::new(NOTES_DIR), &note.rel));
+                let sup = note
+                    .superseded_by
+                    .as_deref()
+                    .map(|s| format!(" → {}", code_span(s)))
+                    .unwrap_or_default();
+                let _ = writeln!(inner, "- [{}]({link}){sup}", escape_inline(&note.title));
+            }
+        }
+
+        if inner.trim().is_empty() {
+            inner.push_str("_No notes yet._\n");
+        }
+
+        let existing = fs::read_to_string(&notes_index_path).ok();
+        let default_doc = "\
 ---
-title: {heading}
+title: Notes catalog
 ---
 
-# {heading}
+# Notes catalog
 
 <!-- nota:begin index -->
 <!-- nota:end index -->
-"
-            );
-            let rendered = splice_marked(existing.as_deref(), "index", &inner, &default_doc);
-            write_if_changed(&sub_index, &rendered, &mut report)?;
-        }
-        category_summaries.push((dir, heading, entries));
+";
+        let rendered = splice_marked(existing.as_deref(), "index", &inner, default_doc);
+        write_if_changed(&notes_index_path, &rendered, &mut report)?;
     }
 
+    // 4. Render `daily/index.md`.
     let mut daily_files: Vec<PathBuf> = collect_markdown_files(vault)
         .into_iter()
         .filter_map(|p| {
@@ -1586,43 +2113,117 @@ title: Daily logs
         write_if_changed(&daily_index, &rendered, &mut report)?;
     }
 
-    // 4. Render root `index.md` (`okf_version: "0.3"`, no `type:`).
+    // 5. Render bounded altitude-based root `index.md` (`okf_version: "0.3"`, no `type:`).
     let mut root_inner = String::new();
     let mut orientation_links = Vec::new();
     for (file, label) in [
         ("user.md", "User profile"),
         ("now.md", "Current focus"),
-        ("log.md", "Wiki changelog"),
+        ("glossary.md", "Glossary"),
+        ("log.md", "Changelog"),
     ] {
         if vault.join(file).exists() {
-            orientation_links.push(format!("- [{label}]({file})"));
+            orientation_links.push(format!("[{label}]({file})"));
         }
+    }
+    if notes_index_path.exists() {
+        let noun = if live_notes_count == 1 {
+            "note"
+        } else {
+            "notes"
+        };
+        orientation_links.push(format!(
+            "[Full catalog](notes/index.md) ({live_notes_count} {noun})"
+        ));
     }
     if !orientation_links.is_empty() {
         root_inner.push_str("## Orientation\n\n");
-        for line in orientation_links {
-            root_inner.push_str(&line);
-            root_inner.push('\n');
+        let _ = writeln!(root_inner, "- {}\n", orientation_links.join(" · "));
+    }
+
+    let mut maps: Vec<&NoteInfo> = graph
+        .notes
+        .iter()
+        .filter(|n| n.is_live() && n.doc_type.as_deref() == Some("map"))
+        .collect();
+    maps.sort_by_key(|n| n.title.to_lowercase());
+    if !maps.is_empty() {
+        let _ = writeln!(root_inner, "## Maps ({})\n", maps.len());
+        for map in maps {
+            let link = link_destination(&map.rel.to_string_lossy());
+            let out_count = map.out_links.len();
+            let noun = if out_count == 1 { "link" } else { "links" };
+            let desc = map
+                .description
+                .as_deref()
+                .map(|d| format!(" — {}", escape_inline(d)))
+                .unwrap_or_default();
+            let _ = writeln!(
+                root_inner,
+                "- [{}]({link}) ({out_count} {noun}){desc}",
+                escape_inline(&map.title)
+            );
         }
         root_inner.push('\n');
     }
 
-    for (dir, heading, entries) in &category_summaries {
-        if entries.is_empty() {
-            continue;
-        }
-        let _ = writeln!(
-            root_inner,
-            "## [{heading}]({dir}/index.md) ({})\n",
-            entries.len()
-        );
-        for entry in entries {
-            let link = link_destination(&entry.rel.to_string_lossy());
+    let mut projects: Vec<&NoteInfo> = graph
+        .notes
+        .iter()
+        .filter(|n| n.is_live() && n.doc_type.as_deref() == Some("project"))
+        .collect();
+    projects.sort_by_key(|n| n.title.to_lowercase());
+    write_compact_entries(&mut root_inner, "Projects", &projects);
+
+    let mut investigations: Vec<&NoteInfo> = graph
+        .notes
+        .iter()
+        .filter(|n| n.is_live() && n.doc_type.as_deref() == Some("investigation"))
+        .collect();
+    investigations.sort_by_key(|n| n.title.to_lowercase());
+    write_compact_entries(&mut root_inner, "Investigations", &investigations);
+
+    if !graph.tag_counts.is_empty() {
+        root_inner.push_str("## Tag atlas\n\n");
+        let shown: Vec<String> = graph
+            .tag_counts
+            .iter()
+            .take(MAX_ROOT_TAGS)
+            .map(|(tag, count)| format!("{} ({count})", code_span(tag)))
+            .collect();
+        let overflow = graph.tag_counts.len().saturating_sub(MAX_ROOT_TAGS);
+        if overflow > 0 {
             let _ = writeln!(
                 root_inner,
-                "- [{}]({link}){}",
-                escape_inline(&entry.title),
-                entry.suffix
+                "{} · _{overflow} more in [notes/index.md](notes/index.md#tag-index)_\n",
+                shown.join(" · ")
+            );
+        } else {
+            let _ = writeln!(root_inner, "{}\n", shown.join(" · "));
+        }
+    }
+
+    if !graph.emergent_hubs.is_empty() || !graph.unmapped.is_empty() {
+        root_inner.push_str("## Graph health\n\n");
+        if !graph.emergent_hubs.is_empty() {
+            let hubs = graph
+                .emergent_hubs
+                .iter()
+                .map(|&idx| {
+                    let note = &graph.notes[idx];
+                    let link = link_destination(&note.rel.to_string_lossy());
+                    let n = note.in_links.len();
+                    format!("[{}]({link}) ({n} backlinks)", escape_inline(&note.title))
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let _ = writeln!(root_inner, "- **Emergent hubs:** {hubs}");
+        }
+        if !graph.unmapped.is_empty() {
+            let _ = writeln!(
+                root_inner,
+                "- **Unmapped notes:** {} ([review queue](notes/index.md#unmapped))",
+                graph.unmapped.len()
             );
         }
         root_inner.push('\n');
@@ -1634,15 +2235,21 @@ title: Daily logs
             "## [Daily logs](daily/index.md) ({})\n",
             daily_files.len()
         );
-        for rel in daily_files.iter().take(5) {
-            let stem = rel
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            let link = link_destination(&rel.to_string_lossy());
-            let _ = writeln!(root_inner, "- [{stem}]({link})");
-        }
+        let recent = daily_files
+            .iter()
+            .take(5)
+            .map(|rel| {
+                let stem = rel
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let link = link_destination(&rel.to_string_lossy());
+                format!("[{stem}]({link})")
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let _ = writeln!(root_inner, "- {recent}");
     }
 
     if root_inner.trim().is_empty() {
@@ -1831,10 +2438,10 @@ mod tests {
             "---\nokf_version: \"0.3\"\ntitle: Wiki\n---\n\n# Wiki\n",
         )
         .unwrap();
-        fs::create_dir_all(vault.join("projects")).unwrap();
+        fs::create_dir_all(vault.join("notes")).unwrap();
         fs::write(
-            vault.join("projects/nota.md"),
-            "---\ntype: project\nstatus: stable\ndescription: Personal memory CLI.\ngenerated:\n  by: agent/test\n  at: 2026-12-20T00:00:00Z\nverified:\n  - by: human:test\n    at: 2026-12-20T00:00:00Z\nupdated_at: 2026-12-25T00:00:00Z\nstale_after: 2026-12-21\n---\n\n# Nota\n\nSee [[Broken]] and [missing](../concepts/none.md), but `[[code]]` is ignored.\n",
+            vault.join("notes/20261220T000000--nota.md"),
+            "---\ntitle: Nota\ntype: project\nstatus: stable\ntags: [cli, rust]\ndescription: Personal memory CLI.\ngenerated:\n  by: agent/test\n  at: 2026-12-20T00:00:00Z\nverified:\n  - by: human:test\n    at: 2026-12-20T00:00:00Z\nupdated_at: 2026-12-25T00:00:00Z\nstale_after: 2026-12-21\n---\n\n# Nota\n\nSee [[Broken]] and [missing](./none.md), but `[[code]]` is ignored.\n",
         )
         .unwrap();
 
@@ -1848,10 +2455,60 @@ mod tests {
                 .iter()
                 .any(|i| i.message.contains("forbidden wikilink `[[Broken]]`"))
         );
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.message.contains("broken relative link `./none.md`"))
+        );
+    }
+
+    #[test]
+    fn warns_on_legacy_folders_title_drift_and_tag_hygiene() {
+        let vault = temp_vault("warnings");
+        fs::create_dir_all(vault.join("concepts")).unwrap();
+        fs::write(
+            vault.join("concepts/old.md"),
+            "---\ntype: concept\nstatus: draft\n---\n\n# Old\n",
+        )
+        .unwrap();
+        fs::create_dir_all(vault.join("notes")).unwrap();
+        fs::write(
+            vault.join("notes/20261230T000001--missing-title.md"),
+            "---\ntype: claim\nstatus: draft\ntags: [BadTag, claim, good-tag]\n---\n\n# Heading only\n",
+        )
+        .unwrap();
+        fs::write(
+            vault.join("notes/20261230T000002--drift.md"),
+            "---\ntitle: YAML Title\ntype: claim\nstatus: draft\n---\n\n# Different Heading\n",
+        )
+        .unwrap();
+
+        let report = check_vault(&vault, "2026-12-30".parse().unwrap()).unwrap();
+        assert_eq!(report.error_count(), 0, "{:?}", report.issues);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.path == "concepts/old.md" && i.message.contains("legacy folder"))
+        );
+        assert!(report.issues.iter().any(|i| {
+            i.path.ends_with("missing-title.md") && i.message.contains("missing YAML `title:`")
+        }));
         assert!(report.issues.iter().any(|i| {
             i.message
-                .contains("broken relative link `../concepts/none.md`")
+                .contains("tag `BadTag` should be lowercase kebab-case")
         }));
+        assert!(report.issues.iter().any(|i| {
+            i.message
+                .contains("tag `claim` duplicates canonical `type:`")
+        }));
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.path.ends_with("drift.md") && i.message.contains("does not match"))
+        );
     }
 
     #[test]
@@ -1887,6 +2544,7 @@ mod tests {
         let entries = store.load().unwrap();
         let first = render_vault(&vault, &entries, Some("omp/deepseek-v4.1-flash")).unwrap();
         assert!(!first.written.is_empty());
+        assert!(vault.join("glossary.md").exists());
         assert!(
             fs::read_to_string(vault.join("daily/2026-12-29.md"))
                 .unwrap()
@@ -1909,6 +2567,7 @@ mod tests {
 
         let check = check_vault(&vault, "2026-12-29".parse().unwrap()).unwrap();
         assert_eq!(check.error_count(), 0, "{:?}", check.issues);
+        assert_eq!(check.warning_count(), 0, "{:?}", check.issues);
     }
 
     #[test]
@@ -1951,7 +2610,7 @@ mod tests {
             ),
             "{daily}"
         );
-        let glossary = fs::read_to_string(vault.join("entities/glossary.md")).unwrap();
+        let glossary = fs::read_to_string(vault.join("glossary.md")).unwrap();
         assert!(glossary.contains(r"Handles \<uid\> paths."), "{glossary}");
         let check = check_vault(&vault, "2026-12-29".parse().unwrap()).unwrap();
         assert_eq!(check.error_count(), 0, "{:?}", check.issues);
@@ -1960,11 +2619,11 @@ mod tests {
     #[test]
     fn render_escapes_link_destinations_for_unusual_filenames() {
         let vault = temp_vault("links");
-        let path = vault.join("concepts/Note (draft) >.md");
+        let path = vault.join("notes/Note (draft) >.md");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(
             &path,
-            "---\ntype: concept\nstatus: draft\ndescription: Plain.\nupdated_at: 2026-12-29T12:00:00Z\n---\n\n# Note\n",
+            "---\ntitle: Note\ntype: map\nstatus: draft\ndescription: Plain.\nupdated_at: 2026-12-29T12:00:00Z\n---\n\n# Note\n",
         )
         .unwrap();
         let store = Store::new(vault.join("data"), "hyperion".into());
@@ -1985,14 +2644,14 @@ mod tests {
         let entries = store.load().unwrap();
         render_vault(&vault, &entries, None).unwrap();
 
-        let sub_index = fs::read_to_string(vault.join("concepts/index.md")).unwrap();
+        let sub_index = fs::read_to_string(vault.join("notes/index.md")).unwrap();
         assert!(
             sub_index.contains("- [Note](<Note (draft) \\>.md>) (`draft`) — Plain."),
             "{sub_index}"
         );
         let root_index = fs::read_to_string(vault.join("index.md")).unwrap();
         assert!(
-            root_index.contains("- [Note](<concepts/Note (draft) \\>.md>) (`draft`) — Plain."),
+            root_index.contains("- [Note](<notes/Note (draft) \\>.md>) (0 links) — Plain."),
             "{root_index}"
         );
         let daily = fs::read_to_string(vault.join("daily/2026-12-29.md")).unwrap();
@@ -2005,70 +2664,122 @@ mod tests {
     }
 
     #[test]
-    fn render_collapses_nested_folders_that_have_their_own_index() {
-        let vault = temp_vault("nested");
+    fn render_builds_altitude_index_reachability_emergent_hubs_and_queries() {
+        let vault = temp_vault("altitude");
         let write = |rel: &str, text: &str| {
             let path = vault.join(rel);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
         };
-        let course = "---\ntitle: LLM course\ndescription: How models work.\n---\n\n# Contents\n\n- [Tokens](tokens.md)\n";
-        write("concepts/llm/index.md", course);
-        for (rel, title) in [
-            ("concepts/alpha.md", "Alpha"),
-            ("concepts/llm/tokens.md", "Tokens"),
-            ("concepts/llm/softmax.md", "Softmax"),
-            ("concepts/llm/attention.md", "Attention"),
-            ("concepts/llm/extra/cache.md", "KV cache"),
-            ("concepts/misc/zeta.md", "Zeta"),
-        ] {
-            write(rel, &format!("---\ntype: concept\n---\n\n# {title}\n"));
-        }
+
         write(
-            "concepts/llm/old.md",
-            "---\ntype: concept\nstatus: deprecated\n---\n\n# Old\n",
+            "notes/20261230T000001--medieval-map.md",
+            "---\ntitle: Medieval transmission\ntype: map\nstatus: draft\ntags: [medieval, historiography]\ndescription: Entry map for Toledo and scholasticism.\n---\n\n# Medieval transmission\n\nStarts at [Demand](./20261230T000002--demand.md).\n",
+        );
+        // 1-hop mapped claim linking to 2-hop mapped claim.
+        write(
+            "notes/20261230T000002--demand.md",
+            "---\ntitle: Domestic demand drove translations\ntype: claim\nstatus: draft\ntags: [medieval, toledo]\ndescription: Demand came first.\n---\n\n# Domestic demand drove translations\n\nSee [Proclus](./20261230T000003--proclus.md) and [Debate](./20261230T000004--debate.md).\n",
+        );
+        write(
+            "notes/20261230T000003--proclus.md",
+            "---\ntitle: Liber de causis came from Proclus\ntype: claim\nstatus: stable\ntags: [medieval, philology]\ndescription: Proclus in Aristotle's cloak.\n---\n\n# Liber de causis came from Proclus\n",
+        );
+        write(
+            "notes/20261230T000004--debate.md",
+            "---\ntitle: Arabic vs Greek channels\ntype: debate\nstatus: draft\ntags: [medieval, historiography]\ndescription: Competing channels.\n---\n\n# Arabic vs Greek channels\n\nCites [Proclus](./20261230T000003--proclus.md).\n",
+        );
+        // Unmapped connected cluster of 3 notes with an emergent hub (2 incoming links).
+        write(
+            "notes/20261230T000005--frederick.md",
+            "---\ntitle: Frederick II in Sicily\ntype: claim\nstatus: draft\ntags: [hohenstaufen, sicily]\n---\n\n# Frederick II in Sicily\n",
+        );
+        write(
+            "notes/20261230T000006--naples.md",
+            "---\ntitle: University of Naples 1224\ntype: claim\nstatus: draft\ntags: [hohenstaufen, universities]\n---\n\n# University of Naples 1224\n\nFounded by [Frederick](./20261230T000005--frederick.md).\n",
+        );
+        write(
+            "notes/20261230T000007--melfi.md",
+            "---\ntitle: Constitutions of Melfi 1231\ntype: claim\nstatus: draft\ntags: [hohenstaufen, law]\n---\n\n# Constitutions of Melfi 1231\n\nIssued by [Frederick](./20261230T000005--frederick.md).\n",
         );
 
-        let entries = Store::new(vault.join("data"), "hyperion".into())
+        let entries = Store::new(vault.join("data"), "amarna".into())
             .load()
             .unwrap();
         render_vault(&vault, &entries, None).unwrap();
 
-        let sub_index = fs::read_to_string(vault.join("concepts/index.md")).unwrap();
+        let root = fs::read_to_string(vault.join("index.md")).unwrap();
+        assert!(root.contains("## Maps (1)"), "{root}");
+        assert!(root.contains("(1 link) — Entry map"), "{root}");
+        assert!(root.contains("`medieval` (4)"), "{root}");
+        assert!(root.contains("`hohenstaufen` (3)"), "{root}");
+        // Leaf mapped claims do not bloat root index.md.
         assert!(
-            sub_index.contains(
-                "<!-- nota:begin index -->\n- [Alpha](alpha.md)\n- [LLM course](llm/index.md) (4 pages) — How models work.\n- [Zeta](misc/zeta.md)\n<!-- nota:end index -->"
-            ),
-            "{sub_index}"
+            !root.contains("Liber de causis came from Proclus"),
+            "{root}"
         );
-        let root_index = fs::read_to_string(vault.join("index.md")).unwrap();
-        assert!(
-            root_index.contains(
-                "## [Concepts](concepts/index.md) (3)\n\n- [Alpha](concepts/alpha.md)\n- [LLM course](concepts/llm/index.md) (4 pages) — How models work.\n- [Zeta](concepts/misc/zeta.md)\n<!-- nota:end index -->"
-            ),
-            "{root_index}"
-        );
-        assert_eq!(
-            fs::read_to_string(vault.join("concepts/llm/index.md")).unwrap(),
-            course
-        );
+        // Unmapped cluster hub surfaces automatically in Graph health.
+        assert!(root.contains("Frederick II in Sicily"), "{root}");
+        assert!(root.contains("**Unmapped notes:** 3"), "{root}");
 
-        let second = render_vault(&vault, &entries, None).unwrap();
-        assert!(second.written.is_empty(), "{:?}", second.written);
+        let catalog = fs::read_to_string(vault.join("notes/index.md")).unwrap();
+        assert!(catalog.contains("## Debates (1)"), "{catalog}");
+        assert!(catalog.contains("## Claims (5)"), "{catalog}");
+        assert!(catalog.contains("## Unmapped (3)"), "{catalog}");
+
+        let unmapped = query_notes(
+            &vault,
+            &NoteFilter {
+                unmapped_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(unmapped.len(), 3);
+
+        let debates = query_notes(
+            &vault,
+            &NoteFilter {
+                tags: vec!["medieval".into()],
+                doc_type: Some("debate".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(debates.len(), 1);
+        assert_eq!(debates[0].title, "Arabic vs Greek channels");
+
+        let check = check_vault(&vault, "2026-12-30".parse().unwrap()).unwrap();
+        assert_eq!(check.error_count(), 0, "{:?}", check.issues);
+        assert_eq!(check.warning_count(), 0, "{:?}", check.issues);
+    }
+
+    #[test]
+    fn next_denote_id_avoids_collisions_and_sanitizes_slugs() {
+        let vault = temp_vault("denote-id");
+        fs::create_dir_all(vault.join("notes")).unwrap();
+        fs::write(vault.join("notes/20261231T014500--first.md"), "").unwrap();
+
+        let ts: Timestamp = "2026-12-31T01:45:00Z".parse().unwrap();
+        assert_eq!(next_denote_id(&vault, ts, None).unwrap(), "20261231T014501");
+        assert_eq!(
+            next_denote_id(&vault, ts, Some("Frederick II & Sicily!")).unwrap(),
+            "20261231T014501--frederick-ii-sicily.md"
+        );
     }
 
     #[test]
     fn rejects_invalid_yaml_and_duplicate_keys_with_file_and_line() {
         let vault = temp_vault("yaml");
-        fs::create_dir_all(vault.join("projects")).unwrap();
+        fs::create_dir_all(vault.join("notes")).unwrap();
         fs::write(
-            vault.join("projects/broken.md"),
-            "---\ntype: concept\ndescription: The fleet repository: host layout\n---\n\n# Broken\n",
+            vault.join("notes/20261229T000001--broken.md"),
+            "---\ntitle: Broken\ntype: concept\ndescription: The fleet repository: host layout\n---\n\n# Broken\n",
         )
         .unwrap();
         fs::write(
-            vault.join("projects/duplicate.md"),
-            "---\ntype: concept\nstatus: draft\nstatus: stable\n---\n\n# Duplicate\n",
+            vault.join("notes/20261229T000002--duplicate.md"),
+            "---\ntitle: Duplicate\ntype: concept\nstatus: draft\nstatus: stable\n---\n\n# Duplicate\n",
         )
         .unwrap();
 
@@ -2077,31 +2788,31 @@ mod tests {
         let broken = report
             .issues
             .iter()
-            .find(|i| i.path == "projects/broken.md")
+            .find(|i| i.path == "notes/20261229T000001--broken.md")
             .expect("broken YAML page must be reported");
-        assert_eq!(broken.line, 3, "{broken:?}");
+        assert_eq!(broken.line, 4, "{broken:?}");
         assert!(broken.message.contains("invalid YAML frontmatter"));
         let duplicate = report
             .issues
             .iter()
-            .find(|i| i.path == "projects/duplicate.md")
+            .find(|i| i.path == "notes/20261229T000002--duplicate.md")
             .expect("duplicate key page must be reported");
-        assert_eq!(duplicate.line, 4, "{duplicate:?}");
+        assert_eq!(duplicate.line, 5, "{duplicate:?}");
         assert!(duplicate.message.contains("duplicated key"));
     }
 
     #[test]
     fn reads_verified_list_and_single_mapping_as_current_events() {
         let vault = temp_vault("verified");
-        fs::create_dir_all(vault.join("concepts")).unwrap();
+        fs::create_dir_all(vault.join("notes")).unwrap();
         fs::write(
-            vault.join("concepts/list.md"),
-            "---\ntype: concept\nstatus: stable\ngenerated:\n  by: agent/test\n  at: 2026-12-20T00:00:00Z\nverified:\n  - by: human:test\n    at: 2026-12-21T00:00:00Z\n  - by: process:test\n    at: 2026-12-19T00:00:00Z\n---\n\n# List\n",
+            vault.join("notes/20261220T000001--list.md"),
+            "---\ntitle: List\ntype: concept\nstatus: stable\ngenerated:\n  by: agent/test\n  at: 2026-12-20T00:00:00Z\nverified:\n  - by: human:test\n    at: 2026-12-21T00:00:00Z\n  - by: process:test\n    at: 2026-12-19T00:00:00Z\n---\n\n# List\n",
         )
         .unwrap();
         fs::write(
-            vault.join("concepts/single.md"),
-            "---\ntype: concept\nstatus: stable\ngenerated:\n  by: agent/test\n  at: 2026-12-20T00:00:00Z\nverified: { by: human:test, at: 2026-12-21T00:00:00Z }\n---\n\n# Single\n",
+            vault.join("notes/20261220T000002--single.md"),
+            "---\ntitle: Single\ntype: concept\nstatus: stable\ngenerated:\n  by: agent/test\n  at: 2026-12-20T00:00:00Z\nverified: { by: human:test, at: 2026-12-21T00:00:00Z }\n---\n\n# Single\n",
         )
         .unwrap();
 
@@ -2114,10 +2825,10 @@ mod tests {
     #[test]
     fn warns_when_generated_is_newer_than_every_verified_event() {
         let vault = temp_vault("stale-verification");
-        fs::create_dir_all(vault.join("concepts")).unwrap();
+        fs::create_dir_all(vault.join("notes")).unwrap();
         fs::write(
-            vault.join("concepts/old.md"),
-            "---\ntype: concept\nstatus: stable\ngenerated:\n  by: agent/test\n  at: 2026-12-25T00:00:00Z\nverified: { by: human:test, at: 2026-12-20T00:00:00Z }\n---\n\n# Old verification\n",
+            vault.join("notes/20261225T000001--old.md"),
+            "---\ntitle: Old verification\ntype: concept\nstatus: stable\ngenerated:\n  by: agent/test\n  at: 2026-12-25T00:00:00Z\nverified: { by: human:test, at: 2026-12-20T00:00:00Z }\n---\n\n# Old verification\n",
         )
         .unwrap();
 
@@ -2136,10 +2847,10 @@ mod tests {
     #[test]
     fn ignores_incomplete_verified_events_with_a_warning() {
         let vault = temp_vault("incomplete-verified");
-        fs::create_dir_all(vault.join("concepts")).unwrap();
+        fs::create_dir_all(vault.join("notes")).unwrap();
         fs::write(
-            vault.join("concepts/partial.md"),
-            "---\ntype: concept\nstatus: stable\ngenerated:\n  by: agent/test\n  at: 2026-12-20T00:00:00Z\nverified:\n  - by: human:test\n  - { by: process:test, at: 2026-12-21T00:00:00Z }\n---\n\n# Partial\n",
+            vault.join("notes/20261220T000001--partial.md"),
+            "---\ntitle: Partial\ntype: concept\nstatus: stable\ngenerated:\n  by: agent/test\n  at: 2026-12-20T00:00:00Z\nverified:\n  - by: human:test\n  - { by: process:test, at: 2026-12-21T00:00:00Z }\n---\n\n# Partial\n",
         )
         .unwrap();
 
@@ -2156,10 +2867,10 @@ mod tests {
     #[test]
     fn rejects_legacy_verification_keys() {
         let vault = temp_vault("legacy");
-        fs::create_dir_all(vault.join("concepts")).unwrap();
+        fs::create_dir_all(vault.join("notes")).unwrap();
         fs::write(
-            vault.join("concepts/legacy.md"),
-            "---\ntype: concept\nstatus: stable\nverified_at: 2026-12-20T00:00:00Z\nverified_by: human:test\ntrust: human-reviewed\n---\n\n# Legacy\n",
+            vault.join("notes/20261220T000001--legacy.md"),
+            "---\ntitle: Legacy\ntype: concept\nstatus: stable\nverified_at: 2026-12-20T00:00:00Z\nverified_by: human:test\ntrust: human-reviewed\n---\n\n# Legacy\n",
         )
         .unwrap();
 
@@ -2177,17 +2888,20 @@ mod tests {
     #[test]
     fn render_keeps_unparseable_pages_in_the_index() {
         let vault = temp_vault("broken-index");
-        fs::create_dir_all(vault.join("concepts")).unwrap();
-        let broken_path = vault.join("concepts/broken.md");
-        let broken = "---\ntype: concept\ndescription: Broken: YAML\n---\n\n# Broken heading\n";
+        fs::create_dir_all(vault.join("notes")).unwrap();
+        let broken_path = vault.join("notes/20261229T000001--broken.md");
+        let broken = "---\ntitle: Broken heading\ntype: concept\ndescription: Broken: YAML\n---\n\n# Broken heading\n";
         fs::write(&broken_path, broken).unwrap();
         let store = Store::new(vault.join("data"), "hyperion".into());
         let entries = store.load().unwrap();
 
         render_vault(&vault, &entries, None).unwrap();
 
-        let sub_index = fs::read_to_string(vault.join("concepts/index.md")).unwrap();
-        assert!(sub_index.contains("(broken.md)"), "{sub_index}");
+        let sub_index = fs::read_to_string(vault.join("notes/index.md")).unwrap();
+        assert!(
+            sub_index.contains("(20261229T000001--broken.md)"),
+            "{sub_index}"
+        );
         assert_eq!(fs::read_to_string(&broken_path).unwrap(), broken);
     }
 }

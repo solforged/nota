@@ -28,7 +28,7 @@ use store::{
     Body, By, CARD_MAX, Card, DECK_MAX, Entries, Entry, Fact, LINE_MAX, Log, Name, QUOTE_MAX, Save,
     State, Store, TAG_MAX, multiline, one_line,
 };
-use wiki::{Severity, WakeMode};
+use wiki::{DocStatus, NoteFilter, NoteMatch, Severity, WakeMode};
 
 const HITS: usize = 10;
 const COMPILER_STALE_HOURS: i64 = 48;
@@ -60,16 +60,14 @@ enum Command {
     Review(ReviewArgs),
     /// Extract scrubbed conversational digests from local sessions into data/digest/
     Digest(DigestArgs),
-    /// Deterministically render daily logs, entities/glossary.md, and OKF index.md maps
+    /// Deterministically render glossary.md, daily logs, notes/index.md, and bounded root index.md
     Render,
-    /// Validate OKF v0.3 frontmatter, strict relative links, trust expiry, and staleness
+    /// Validate OKF v0.3 frontmatter, strict relative links, tag/title hygiene, and staleness
     Check(CheckArgs),
-    /// Search past sessions, Markdown notes, logs, facts, saved items, cards, and names
-    Find {
-        /// Words to look for; a match has all of them, in any order
-        #[arg(required = true)]
-        words: Vec<String>,
-    },
+    /// Generate a collision-free UTC Denote timestamp ID (optionally with a slugged filename)
+    Id(IdArgs),
+    /// Search past sessions, flat wiki notes (with --tag/--type/--status/--unmapped), logs, facts, saves, cards, and names
+    Find(FindArgs),
     /// Show a search result, saved item, log entry, card, or name in full
     Open {
         /// A pointer from `nota find`, the ID of a saved item, log entry, fact, or card, or a name
@@ -362,9 +360,34 @@ struct DigestArgs {
 
 #[derive(Args)]
 struct CheckArgs {
-    /// Treat warnings (stale pages, changed since verified, missing superseded_by) as errors
+    /// Treat warnings (stale pages, changed since verified, missing superseded_by, tag/title hygiene) as errors
     #[arg(long)]
     strict: bool,
+}
+
+#[derive(Args)]
+struct IdArgs {
+    /// Optional short slug to produce a full filename (`YYYYMMDDTHHMMSS--<slug>.md`)
+    #[arg(long)]
+    slug: Option<String>,
+}
+
+#[derive(Args)]
+struct FindArgs {
+    /// Words to look for; optional when filtering wiki notes with --tag/--type/--status/--unmapped
+    words: Vec<String>,
+    /// Filter wiki notes by YAML tag (repeatable; all must match)
+    #[arg(long = "tag", value_name = "TAG")]
+    tags: Vec<String>,
+    /// Filter wiki notes by YAML type (e.g. map, claim, debate, reference, project)
+    #[arg(long = "type", value_name = "TYPE")]
+    doc_type: Option<String>,
+    /// Filter wiki notes by status (draft, stable, deprecated)
+    #[arg(long, value_name = "STATUS")]
+    status: Option<String>,
+    /// Show only unmapped wiki notes (unreachable from any map, project, or investigation)
+    #[arg(long)]
+    unmapped: bool,
 }
 
 #[derive(Args)]
@@ -511,7 +534,11 @@ fn main() -> Result<()> {
             )
         }
         Some(Command::Check(args)) => check_cmd(&vault, args.strict, today())?,
-        Some(Command::Find { words }) => find(&store, &places, &words)?,
+        Some(Command::Id(args)) => format!(
+            "{}\n",
+            wiki::next_denote_id(&vault, Timestamp::now(), args.slug.as_deref())?
+        ),
+        Some(Command::Find(args)) => find(&store, &places, &vault, args)?,
         Some(Command::Open { what, context }) => open(&store, &places, &what, context)?,
         Some(Command::Rules {
             subagent,
@@ -745,6 +772,8 @@ struct Calls {
     card: &'static str,
     waiting: &'static str,
     follow_up: &'static str,
+    note_name: &'static str,
+    find_notes: &'static str,
     check: &'static str,
 }
 
@@ -758,6 +787,8 @@ const SHELL: Calls = Calls {
     card: "`nota card add --prompt \"<prompt>\" --answer \"<answer>\"` (optionally `--deck \"<deck>\"`)",
     waiting: "`nota` lists what's waiting",
     follow_up: "`nota save <id>` with `--done`, `--drop`, or `--later <date>`",
+    note_name: "`nota id --slug <slug>`",
+    find_notes: "`nota find --tag <tag> --type <type> --unmapped`",
     check: "`nota check`",
 };
 
@@ -772,6 +803,8 @@ const MEMORY_TOOL: Calls = Calls {
     card: "`memory` action `card`, with `prompt` and `answer` (optionally `deck`)",
     waiting: "`memory` action `save` without a `query` lists what's waiting",
     follow_up: "action `save` with the item's ID as `query`, and `status` `done` or `drop`, or a `later` date",
+    note_name: "`YYYYMMDDTHHMMSS--slug.md`, in UTC",
+    find_notes: "`memory` action `find`",
     check: "`memory` action `check`",
 };
 
@@ -849,6 +882,8 @@ fn main_agent_rules(calls: &Calls) -> String {
         card,
         waiting,
         follow_up,
+        note_name,
+        find_notes,
         check,
         ..
     } = calls;
@@ -858,7 +893,7 @@ fn main_agent_rules(calls: &Calls) -> String {
 - Asked to save something for later? Do that the same way: {save}. Save only what the user asks you to.
 - Asked to make a flash card? Use {card}.
 - The user may be shown a saved item, due-card count, compiler status, or draft wiki count when a session starts; you aren't. If they mention a saved item, {waiting}. Then {follow_up} (in three days, unless they say).
-- Personal OKF v0.3 wiki lives in `$MEMORY_DIR` (`~/wiki`). Read relevant pages from the wiki map before answering exploratory, planning, or personal questions; edit wiki Markdown directly only when asked or during `/tend`, using YAML frontmatter with `type:` and relative Markdown links (never `[[wikilinks]]`), then verify with {check}.
+- Personal OKF v0.3 wiki lives in `$MEMORY_DIR` (`~/wiki`). All knowledge notes live flat in `notes/` with Denote filenames ({note_name}), YAML `title:`, `type:`, and `tags:`, and relative Markdown links (never `[[wikilinks]]`). Start from the Maps and Tag Atlas in `index.md` or query via {find_notes}; edit wiki Markdown directly only when asked or during `/tend`, then verify with {check}.
 "
     )
 }
@@ -1674,15 +1709,70 @@ fn show_card(entry: &Entry, card: &Card, stage: CardStage, now: Timestamp) -> St
     out
 }
 
-fn find(store: &Store, places: &Places, words: &[String]) -> Result<String> {
-    let words: Vec<String> = words
+fn format_note_match(m: &NoteMatch) -> String {
+    let doc_type = m.doc_type.as_deref().unwrap_or("-");
+    let status = m.status.map(|s| s.label()).unwrap_or("-");
+    let mapped = if m.mapped { "" } else { " unmapped" };
+    let tags = if m.tags.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", m.tags.join(", "))
+    };
+    format!(
+        "{}  {doc_type}  {status}  in:{} out:{}{mapped}  {}{tags}",
+        m.rel.display(),
+        m.in_degree,
+        m.out_degree,
+        m.title
+    )
+}
+
+fn find(store: &Store, places: &Places, vault: &Path, args: FindArgs) -> Result<String> {
+    let words: Vec<String> = args
+        .words
         .iter()
         .flat_map(|word| word.split_whitespace())
         .map(String::from)
         .collect();
-    if words.is_empty() {
-        bail!("nothing to look for");
+    let parsed_status = match args.status.as_deref() {
+        None => None,
+        Some(raw) => match DocStatus::parse(raw) {
+            Some(status) => Some(status),
+            None => bail!("invalid --status `{raw}` (expected draft, stable, or deprecated)"),
+        },
+    };
+    let has_note_filters = !args.tags.is_empty()
+        || args.doc_type.is_some()
+        || parsed_status.is_some()
+        || args.unmapped;
+    if words.is_empty() && !has_note_filters {
+        bail!("nothing to look for (pass words, or --tag/--type/--status/--unmapped)");
     }
+
+    let note_matches = wiki::query_notes(
+        vault,
+        &NoteFilter {
+            words: words.clone(),
+            tags: args.tags,
+            doc_type: args.doc_type,
+            status: parsed_status,
+            unmapped_only: args.unmapped,
+        },
+    )?;
+
+    if has_note_filters {
+        let noun = if note_matches.len() == 1 {
+            "note"
+        } else {
+            "notes"
+        };
+        let mut out = format!("{FIND_HEADER} {} {noun}\n", note_matches.len());
+        for m in &note_matches {
+            let _ = writeln!(out, "{}", format_note_match(m));
+        }
+        return Ok(out);
+    }
+
     let entries = store.load()?;
     let asking = session().map(|session| session.id);
     let found = places.find(&words, asking.as_deref(), HITS)?;
@@ -1707,6 +1797,9 @@ fn find(store: &Store, places: &Places, words: &[String]) -> Result<String> {
         let _ = write!(out, "; showing {}", found.hits.len());
     }
     out.push('\n');
+    for m in &note_matches {
+        let _ = writeln!(out, "{}", format_note_match(m));
+    }
     for (entry, name) in entries.names().filter(|(entry, name)| {
         has_all(&format!("{} {} {}", entry.id, name.is, name.also.join(" ")))
     }) {
@@ -1916,10 +2009,10 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        std::fs::create_dir_all(vault.join("concepts")).unwrap();
+        std::fs::create_dir_all(vault.join("notes")).unwrap();
         std::fs::write(
-            vault.join("concepts/okf.md"),
-            "---\ntype: concept\nstatus: draft\ndescription: OKF draft.\n---\n\n# OKF\n",
+            vault.join("notes/20270104T000000--okf.md"),
+            "---\ntitle: OKF\ntype: concept\nstatus: draft\ndescription: OKF draft.\n---\n\n# OKF\n",
         )
         .unwrap();
 

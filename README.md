@@ -1,6 +1,6 @@
 # Nota
 
-Personal memory and OKF v0.3 LLM-wiki tooling for one person and the agents they work with: conflict-free append logs (`name`, `log`, `fact`, `save`, `card`), FSRS-4.5 flash cards, live transcript search, scrubbed cross-host session digests, deterministic Markdown rendering (`daily/`, `entities/glossary.md`, `index.md`), and structural OKF v0.3 validation.
+Personal memory and OKF v0.3 LLM-wiki tooling for one person and the agents they work with: conflict-free append logs (`name`, `log`, `fact`, `save`, `card`), FSRS-4.5 flash cards, live transcript search, scrubbed cross-host session digests, deterministic Markdown rendering (`glossary.md`, `daily/`, `notes/index.md`, and bounded altitude-based `index.md`), Denote timestamp IDs (`nota id`), tag/type/graph queries (`nota find`), and structural OKF v0.3 validation.
 
 Everything lives in one Obsidian-Sync-backed folder (`~/wiki`, overrideable with `NOTA_DIR` or `MEMORY_DIR`) with zero database and zero external runtime dependencies.
 
@@ -33,10 +33,12 @@ nota review --undo c-7k2m                         # undo the latest review for a
 
 nota digest                                       # extract scrubbed local session digests
 nota digest --stdin < chat.json                   # digest part of a chat sent by a harness
-nota render                                       # render daily/, entities/glossary.md, and index.md
-nota check [--strict]                             # validate OKF v0.3 frontmatter, links, and trust
+nota id [--slug toledo-demand]                    # collision-free UTC Denote ID / filename
+nota render                                       # render glossary.md, daily/, notes/index.md, and bounded index.md
+nota check [--strict]                             # validate OKF v0.3 frontmatter, links, tags, titles, and trust
 
-nota find porson license                          # search sessions, synced digests, notes, and entries
+nota find porson license                          # search sessions, synced digests, flat notes, and entries
+nota find --tag medieval --type debate            # filter notes/ by YAML tags, type, status, or --unmapped
 nota open 01a29b86-1160:216 -C 2                  # open a pointer, save, log, fact, card, or name
 ```
 

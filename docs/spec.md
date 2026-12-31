@@ -5,23 +5,22 @@ Memory for one person and the agents they work with, stored in one Obsidian-Sync
 It combines three layers in one binary:
 
 1. **Append-only structured logs (OptMem pattern):** local names (`nota name`), high-signal milestones (`nota log`), facts learned about the user (`nota fact`), explicit saved items (`nota save`), and FSRS-4.5 flash cards (`nota card`, `nota review`).
-2. **Cross-host scrubbed digests & deterministic daily views:** periodic `nota digest` extracts compact user/assistant conversational text across `omp`, Pi, Claude Code, and Antigravity; `nota render` deterministically builds `daily/YYYY-MM-DD.md`, `entities/glossary.md`, and `index.md` maps.
-3. **Compounding OKF v0.3 LLM wiki:** structured Markdown pages (`projects/`, `concepts/`, `entities/`, `investigations/`, `interests/`, `user.md`, `now.md`, `log.md`) validated by `nota check`, drafted by a single-host compiler (`amarna`), and curated via `/tend`.
+2. **Cross-host scrubbed digests & deterministic daily views:** periodic `nota digest` extracts compact user/assistant conversational text across `omp`, Pi, Claude Code, and Antigravity; `nota render` deterministically builds `glossary.md`, `daily/YYYY-MM-DD.md`, `notes/index.md`, and the bounded altitude-based root `index.md`.
+3. **Flat Denote OKF v0.3 wiki:** all durable knowledge notes live flat inside `notes/` (`YYYYMMDDTHHMMSS--slug.md`, minted with `nota id`) with orthogonal YAML `title:`, `type:` (`map`, `claim`, `debate`, `reference`, `project`, `investigation`, `concept`, `entity`), and `tags:`, validated by `nota check`, queried with `nota find --tag/--type/--status/--unmapped`, drafted by a single-host compiler (`amarna`), and curated via `/tend`.
 
 ## Storage
 
 ```text
 <vault>/
-  index.md                          OKF v0.3 root index (no `type:`, rendered by `nota render`)
+  index.md                          Bounded altitude map (OKF v0.3, no `type:`, rendered by `nota render`)
   log.md                            Compile/tend changelog and suggested updates for stable pages
   user.md                           Durable user profile (`## Snapshot` & `## Working style` protected)
   now.md                            Current focus and active threads
-  daily/YYYY-MM-DD.md               Deterministically rendered daily activity logs
-  projects/                         type: project (+ rendered index.md)
-  concepts/                         type: concept (+ rendered index.md)
-  entities/                         type: entity (+ rendered glossary.md & index.md)
-  investigations/                   type: investigation (+ rendered index.md)
-  interests/                        type: interest (+ rendered index.md)
+  glossary.md                       Deterministically rendered local names (`type: entity`)
+  library.base                      Multi-view Obsidian Base over `notes/` (ignored by `nota check`)
+  notes/                            One flat Denote drawer (`YYYYMMDDTHHMMSS--slug.md` + off-wake `index.md`)
+  daily/YYYY-MM-DD.md               Deterministically rendered daily activity logs (+ `daily/index.md`)
+  assets/                           Images, SVGs, and manuscript plates
   data/
     log/<host>-YYYY-MM.jsonl        names, milestones, facts, saved items, and card definitions
     reviews/<host>-YYYY-MM.jsonl    FSRS-4.5 review and undo events
@@ -29,7 +28,7 @@ It combines three layers in one binary:
     state/compiler-status.json      single-writer compiler watermarks and health status
 ```
 
-The rendered `index.md` maps list the pages under each concept directory, including nested ones. A direct subfolder with its own hand-written `index.md` (such as `concepts/llm/index.md`) instead gets one line linking to it, with its title, `description`, and count of pages that aren't deprecated; `nota render` never changes that file.
+Root `index.md` stays bounded for waking agents (`INDEX_MAX` = 4,500 bytes): `nota render` emits `## Orientation`, curated `## Maps` (with outgoing link counts), active `## Projects` and `## Investigations`, a `## Tag atlas` (top tags with counts), `## Graph health` (emergent high-backlink hubs and unmapped count), and recent daily logs. The complete catalog grouped by `type:`, plus `## Unmapped`, `## Tag index`, and `## Deprecated`, lives off the wake path in `notes/index.md`. Directed graph reachability from root entry points (`map`, `project`, `investigation`) defines whether a note in `notes/` is mapped or unmapped.
 
 The vault is `$NOTA_DIR`, else `$MEMORY_DIR`, else `~/wiki`.
 
@@ -91,8 +90,8 @@ An `undo` event cancels the matching `(card_id, target_ts)` review event before 
 - Internal links must be standard relative Markdown links pointing to existing files inside the vault; `[[wikilinks]]` and leading-`/` internal links are rejected.
 - Reviews use OKF's `verified` list of `{by, at}` events (a single mapping is accepted). An event is current when its `at` is at or after `generated.at` (or when `generated` is absent); Nota also compares `updated_at`. Events missing `by` or `at` are ignored with a warning.
 - The old `verified_at`, `verified_by`, and `trust` keys are errors; replace them with `verified`.
-- Trust expiry (a verified page with no current event), `stale_after` dates before today, and deprecated pages without `superseded_by` are reported as warnings (or errors under `--strict`).
-- Rendered `daily/` and `entities/glossary.md` pages stamp `generated.by` with the active harness and model type (for example `omp/deepseek-v4.1-flash`), reusing the newest local session transcript when a render has no live session, such as the periodic timer.
+- Trust expiry (a verified page with no current event), `stale_after` dates before today, deprecated pages without `superseded_by`, missing YAML `title:` or `title:`/`# ` heading drift inside `notes/`, non-kebab-case or `type:`-duplicating YAML `tags:`, and stray Markdown files in legacy category folders (`projects/`, `concepts/`, `entities/`, `investigations/`, `interests/`) are reported as warnings (or errors under `--strict`).
+- Rendered `daily/` and root `glossary.md` pages stamp `generated.by` with the active harness and model type (for example `omp/deepseek-v4.1-flash`), reusing the newest local session transcript when a render has no live session, such as the periodic timer.
 
 ## Harness contract
 

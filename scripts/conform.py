@@ -530,7 +530,7 @@ def pi_sessions_are_told_apart_from_omps(home):
         said("assistant", "02:21:00", "ok"),
     )
 
-    glossary = home.root / "wiki/entities/glossary.md"
+    glossary = home.root / "wiki/glossary.md"
     # Both set the same variables, and either can have started the other.
     for by, env in (
         ("pi/pi-model", {"PI_SESSION_ID": "x", "PI_SESSION_FILE": str(pi)}),
@@ -732,26 +732,33 @@ def log_entries_are_recorded_searchable_and_rendered_deterministically(home):
 
     home.prints("name", "Amarna", "--is", "Bare-metal NixOS workstation.", "--see", "~/src/nix-config")
     home.write(
-        "wiki/projects/nix-config.md",
-        "---\ntype: project\nstatus: stable\ndescription: Unified fleet configuration.\ngenerated:\n  by: human:sol\n  at: 2026-12-29T12:00:00Z\n---\n\n# Nix config\n\nSee [Glossary](../entities/glossary.md).\n",
+        "wiki/notes/20261229T120000--nix-config.md",
+        "---\ntitle: Nix config\ntype: project\nstatus: stable\ntags: [fleet, nix]\ndescription: Unified fleet configuration.\ngenerated:\n  by: human:sol\n  at: 2026-12-29T12:00:00Z\n---\n\n# Nix config\n\nSee [Glossary](../glossary.md).\n",
     )
 
     first = home.prints("render")
     includes(first, "rendered ")
-    equal(home.prints("render"), "rendered 0 updated, 6 unchanged\n")
+    equal(home.prints("render"), "rendered 0 updated, 5 unchanged\n")
 
     # Daily log preserves manual prose outside markers across re-renders.
     daily_path = home.root / "wiki/daily/2026-12-29.md"
     daily_text = daily_path.read_text()
     includes(daily_text, "Unified fleet on nix-config [fleet, nix]")
-    includes(daily_text, "[Nix config](../projects/nix-config.md) (`stable`)")
+    includes(daily_text, "[Nix config](../notes/20261229T120000--nix-config.md) (`stable`)")
     daily_path.write_text(daily_text + "\n## Manual note\n\nHandwritten context.\n")
-    equal(home.prints("render"), "rendered 0 updated, 6 unchanged\n")
+    equal(home.prints("render"), "rendered 0 updated, 5 unchanged\n")
     includes(daily_path.read_text(), "Handwritten context.")
 
-    includes((home.root / "wiki/entities/glossary.md").read_text(), "- **Amarna** — Bare-metal NixOS workstation. (`~/src/nix-config`)")
-    includes((home.root / "wiki/index.md").read_text(), 'okf_version: "0.3"')
-    includes(home.prints("check"), "0 errors, 0 warnings")
+    includes((home.root / "wiki/glossary.md").read_text(), "- **Amarna** — Bare-metal NixOS workstation. (`~/src/nix-config`)")
+    root_index = (home.root / "wiki/index.md").read_text()
+    includes(root_index, 'okf_version: "0.3"')
+    includes(root_index, "## Projects (1)")
+    includes(root_index, "`fleet` (1)")
+    includes((home.root / "wiki/notes/index.md").read_text(), "## Projects (1)")
+    includes(home.prints("find", "--tag", "nix", "--type", "project"), "Nix config")
+    denote = home.prints("id", "--slug", "Toledo Demand!").strip()
+    equal(bool(re.fullmatch(r"\d{8}T\d{6}--toledo-demand\.md", denote)), True)
+    includes(home.prints("check", "--strict"), "0 errors, 0 warnings")
 
 
 @case
@@ -759,16 +766,16 @@ def check_enforces_okf_frontmatter_relative_links_and_trust_expiry(home):
     home.write("wiki/index.md", "---\nokf_version: \"0.3\"\ntitle: Wiki\n---\n\n# Wiki\n")
     home.write("wiki/log.md", "---\ntype: log\n---\n\n# Log\n")
     home.write(
-        "wiki/concepts/sample.md",
-        "---\ntype: concept\nstatus: stable\nverified:\n  - {by: human:test, at: 2026-12-20T00:00:00Z}\nupdated_at: 2026-12-25T00:00:00Z\nstale_after: 2020-01-01\n---\n\n# Sample\n\nBad [[WikiLink]] and [missing](../projects/none.md).\n",
+        "wiki/notes/20261225T000000--sample.md",
+        "---\ntitle: Sample\ntype: concept\nstatus: stable\nverified:\n  - {by: human:test, at: 2026-12-20T00:00:00Z}\nupdated_at: 2026-12-25T00:00:00Z\nstale_after: 2020-01-01\n---\n\n# Sample\n\nBad [[WikiLink]] and [missing](./none.md).\n",
     )
     home.refuses("reserved index.md / log.md must not declare `type:`", "check")
 
     # Fix errors, leaving only warnings: passes normal check, fails --strict.
     home.write("wiki/log.md", "# Log\n")
     home.write(
-        "wiki/concepts/sample.md",
-        "---\ntype: concept\nstatus: stable\nverified:\n  - {by: human:test, at: 2026-12-20T00:00:00Z}\nupdated_at: 2026-12-25T00:00:00Z\nstale_after: 2020-01-01\n---\n\n# Sample\n\nValid link to [Wiki](../index.md).\n",
+        "wiki/notes/20261225T000000--sample.md",
+        "---\ntitle: Sample\ntype: concept\nstatus: stable\nverified:\n  - {by: human:test, at: 2026-12-20T00:00:00Z}\nupdated_at: 2026-12-25T00:00:00Z\nstale_after: 2020-01-01\n---\n\n# Sample\n\nValid link to [Wiki](../index.md).\n",
     )
     out = home.prints("check")
     includes(out, "changed since verified")
@@ -781,12 +788,12 @@ def check_enforces_okf_frontmatter_relative_links_and_trust_expiry(home):
 def check_reports_invalid_yaml_duplicate_keys_and_old_trust_keys(home):
     home.write("wiki/index.md", "---\nokf_version: \"0.3\"\ntitle: Wiki\n---\n\n# Wiki\n")
     home.write(
-        "wiki/concepts/colon.md",
-        "---\ntype: concept\ndescription: Fleet repository: host layout\n---\n\n# Colon\n",
+        "wiki/notes/20261229T000001--colon.md",
+        "---\ntitle: Colon\ntype: concept\ndescription: Fleet repository: host layout\n---\n\n# Colon\n",
     )
     home.write(
-        "wiki/concepts/duplicate.md",
-        "---\ntype: concept\nstatus: draft\nstatus: stable\n---\n\n# Duplicate\n",
+        "wiki/notes/20261229T000002--duplicate.md",
+        "---\ntitle: Duplicate\ntype: concept\nstatus: draft\nstatus: stable\n---\n\n# Duplicate\n",
     )
     home.write(
         "wiki/user.md",
@@ -794,8 +801,8 @@ def check_reports_invalid_yaml_duplicate_keys_and_old_trust_keys(home):
     )
     ran = home.run("check")
     equal((ran.code, ran.out), (1, ""))
-    includes(ran.err, "concepts/colon.md:3: error: invalid YAML frontmatter")
-    includes(ran.err, "concepts/duplicate.md:4: error: invalid YAML frontmatter: duplicated key")
+    includes(ran.err, "notes/20261229T000001--colon.md:4: error: invalid YAML frontmatter")
+    includes(ran.err, "notes/20261229T000002--duplicate.md:5: error: invalid YAML frontmatter: duplicated key")
     includes(
         ran.err,
         "user.md:4: error: `verified_at` is not an OKF v0.3 field; replace it with `verified:",
