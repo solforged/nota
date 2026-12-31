@@ -108,6 +108,8 @@ enum Harness {
     Agy,
     /// Plain text, plus learned facts that are still waiting for review
     Hermes,
+    /// Plain text, worded for the `memory` tool of Pi's extension instead of the shell
+    Pi,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -134,7 +136,7 @@ impl Harness {
                 "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}
             }),
             Harness::Agy => json!({"injectSteps": [{"systemMessage": {"systemMessage": text}}]}),
-            Harness::Hermes => return text.to_string(),
+            Harness::Hermes | Harness::Pi => return text.to_string(),
         }
         .to_string()
     }
@@ -518,7 +520,11 @@ fn main() -> Result<()> {
         }) => {
             let cwd = env::current_dir().unwrap_or_else(|_| home.clone());
             let entries = store.load()?;
-            let mut rules = rules(&entries, &vault, subagent, mode.into(), &cwd);
+            let calls = match harness {
+                Some(Harness::Pi) => &MEMORY_TOOL,
+                _ => &SHELL,
+            };
+            let mut rules = rules(&entries, &vault, subagent, mode.into(), &cwd, calls);
             // Other agents get a fact only once it has been reviewed into user.md.
             if matches!(harness, Some(Harness::Hermes)) && !subagent {
                 rules.push_str(&learned_facts(&entries));
@@ -728,10 +734,59 @@ fn overview(store: &Store) -> Result<String> {
     Ok(out)
 }
 
-fn rules(entries: &Entries, vault: &Path, subagent: bool, mode: WakeMode, cwd: &Path) -> String {
-    let mut out =
-        "# Nota\n\n`nota` keeps names, saved items, flash cards, activity logs, past sessions, and the OKF v0.3 wiki.\n\n"
-            .to_string();
+/// How an agent reaches nota, so that every harness gets the same rules.
+struct Calls {
+    nota: &'static str,
+    look_up: &'static str,
+    search: &'static str,
+    define: &'static str,
+    log: &'static str,
+    save: &'static str,
+    card: &'static str,
+    waiting: &'static str,
+    follow_up: &'static str,
+    check: &'static str,
+}
+
+const SHELL: Calls = Calls {
+    nota: "`nota`",
+    look_up: "look it up: `nota name <name>...`",
+    search: "`nota find <words>`, then `nota open <pointer>`",
+    define: "while piggybacking on a shell step you're already running: `nota name <name> --is \"<one-line meaning>\"`",
+    log: "while piggybacking on a shell step: `nota log \"<one-line milestone>\" [--tag <topic>] [--see <path>]`",
+    save: "`nota save \"<what>\" --why \"<their reason>\"`",
+    card: "`nota card add --prompt \"<prompt>\" --answer \"<answer>\"` (optionally `--deck \"<deck>\"`)",
+    waiting: "`nota` lists what's waiting",
+    follow_up: "`nota save <id>` with `--done`, `--drop`, or `--later <date>`",
+    check: "`nota check`",
+};
+
+/// The `memory` tool in Pi's extension, whose actions carry the same names as nota's commands.
+const MEMORY_TOOL: Calls = Calls {
+    nota: "The `memory` tool",
+    look_up: "look it up with the `memory` tool: action `name`, with the name as `query`",
+    search: "`memory` action `find` with words as `query`, then `open` with a pointer it returned",
+    define: "alongside a tool call you're already making: `memory` action `name`, with the name as `query` and a one-line meaning as `is`",
+    log: "alongside a tool call you're already making: `memory` action `log`, with the one-line milestone as `query`, and `tags` or a `see` path if they help",
+    save: "`memory` action `save`, with what to save as `query` and their reason as `why`",
+    card: "`memory` action `card`, with `prompt` and `answer` (optionally `deck`)",
+    waiting: "`memory` action `save` without a `query` lists what's waiting",
+    follow_up: "action `save` with the item's ID as `query`, and `status` `done` or `drop`, or a `later` date",
+    check: "`memory` action `check`",
+};
+
+fn rules(
+    entries: &Entries,
+    vault: &Path,
+    subagent: bool,
+    mode: WakeMode,
+    cwd: &Path,
+    calls: &Calls,
+) -> String {
+    let mut out = format!(
+        "# Nota\n\n{} keeps names, saved items, flash cards, activity logs, past sessions, and the OKF v0.3 wiki.\n\n",
+        calls.nota
+    );
     let names: Vec<&str> = sorted_names(entries)
         .iter()
         .map(|(entry, _)| entry.id.as_str())
@@ -740,15 +795,18 @@ fn rules(entries: &Entries, vault: &Path, subagent: bool, mode: WakeMode, cwd: &
         let _ = writeln!(
             out,
             "- These names mean something particular here, whatever else they mean elsewhere: {}. \
-             Before relying on one you haven't seen explained, look it up: `nota name <name>...`.",
-            names.join(", ")
+             Before relying on one you haven't seen explained, {}.",
+            names.join(", "),
+            calls.look_up
         );
     }
-    out.push_str(
-        "- Before answering about earlier work or personal notes: `nota find <words>`, then `nota open <pointer>` (or read a matched Markdown file directly).\n",
+    let _ = writeln!(
+        out,
+        "- Before answering about earlier work or personal notes: {} (or read a matched Markdown file directly).",
+        calls.search
     );
     if !subagent {
-        out.push_str(MAIN_AGENT_RULES);
+        out.push_str(&main_agent_rules(calls));
         let orientation = wiki::wake_context(vault, mode, cwd);
         out.push_str(&orientation);
     }
@@ -783,13 +841,27 @@ fn learned_facts(entries: &Entries) -> String {
     out
 }
 
-const MAIN_AGENT_RULES: &str = r#"- When you encounter an unlisted local proper noun (a host, personal repo, custom tool, or cross-project term a fresh model wouldn't know or would misread), define it while piggybacking on a shell step you're already running: `nota name <name> --is "<one-line meaning>"`. Never add repo-internal symbols, flags, or filenames.
-- When a session reaches a high-signal milestone (a cross-project decision, architectural trade-off, solved root cause, or substantive personal thread — 0–3 lines per session, never routine edits, test runs, or git commits), log it while piggybacking on a shell step: `nota log "<one-line milestone>" [--tag <topic>] [--see <path>]`.
-- Asked to save something for later? Do that the same way: `nota save "<what>" --why "<their reason>"`. Save only what the user asks you to.
-- Asked to make a flash card? Use `nota card add --prompt "<prompt>" --answer "<answer>"` (optionally `--deck "<deck>"`).
-- The user may be shown a saved item, due-card count, compiler status, or draft wiki count when a session starts; you aren't. If they mention a saved item, `nota` lists what's waiting. Then `nota save <id>` with `--done`, `--drop`, or `--later <date>` (in three days, unless they say).
-- Personal OKF v0.3 wiki lives in `$MEMORY_DIR` (`~/wiki`). Read relevant pages from the wiki map before answering exploratory, planning, or personal questions; edit wiki Markdown directly only when asked or during `/tend`, using YAML frontmatter with `type:` and relative Markdown links (never `[[wikilinks]]`), then verify with `nota check`.
-"#;
+fn main_agent_rules(calls: &Calls) -> String {
+    let Calls {
+        define,
+        log,
+        save,
+        card,
+        waiting,
+        follow_up,
+        check,
+        ..
+    } = calls;
+    format!(
+        "- When you encounter an unlisted local proper noun (a host, personal repo, custom tool, or cross-project term a fresh model wouldn't know or would misread), define it {define}. Never add repo-internal symbols, flags, or filenames.
+- When a session reaches a high-signal milestone (a cross-project decision, architectural trade-off, solved root cause, or substantive personal thread — 0–3 lines per session, never routine edits, test runs, or git commits), log it {log}.
+- Asked to save something for later? Do that the same way: {save}. Save only what the user asks you to.
+- Asked to make a flash card? Use {card}.
+- The user may be shown a saved item, due-card count, compiler status, or draft wiki count when a session starts; you aren't. If they mention a saved item, {waiting}. Then {follow_up} (in three days, unless they say).
+- Personal OKF v0.3 wiki lives in `$MEMORY_DIR` (`~/wiki`). Read relevant pages from the wiki map before answering exploratory, planning, or personal questions; edit wiki Markdown directly only when asked or during `/tend`, using YAML frontmatter with `type:` and relative Markdown links (never `[[wikilinks]]`), then verify with {check}.
+"
+    )
+}
 
 fn check_cmd(vault: &Path, strict: bool, today: Date) -> Result<String> {
     let report = wiki::check_vault(vault, today)?;

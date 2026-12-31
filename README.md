@@ -40,7 +40,7 @@ nota find porson license                          # search sessions, synced dige
 nota open 01a29b86-1160:216 -C 2                  # open a pointer, save, log, fact, card, or name
 ```
 
-Harnesses call hidden `nota rules [--mode auto|thin|rich] [--subagent] [--harness claude|agy|hermes]` and `nota reminder`. The single-host background compiler calls hidden `nota compile-pack` and `nota compile-finish`. Set `NOTA_DISABLE=1` (or `MEMO_DISABLE=1`) to disable `nota` in a session.
+Harnesses call hidden `nota rules [--mode auto|thin|rich] [--subagent] [--harness claude|agy|hermes|pi]` and `nota reminder`. The single-host background compiler calls hidden `nota compile-pack` and `nota compile-finish`. Set `NOTA_DISABLE=1` (or `MEMO_DISABLE=1`) to disable `nota` in a session.
 
 ## Hermes Agent
 

@@ -99,6 +99,7 @@ An `undo` event cancels the matching `(card_id, target_ts)` review event before 
   - **Rich mode** (outside a git repo, or inside `~/wiki`): thin mode plus the 2 most recent `daily/` logs.
   - **Subagents (`--subagent`):** read-only lookup/search instructions and sorted active names only.
   - **Hermes (`--harness hermes`):** plain text, plus up to 3,500 bytes of unreviewed facts, newest first. Other harnesses get a fact only once it is in `user.md`, though `nota find` shows it as unreviewed.
+  - **Pi (`--harness pi`):** plain text with the same rules, worded for the `memory` tool of the extension in `~/src/pi-mono`, which runs nota on the host. Pi's sandbox has no nota to run in a shell.
 - **Hermes plugin (`hermes/`):** the only memory Hermes has once its built-in store is off.
   - After 30 quiet minutes, on `/new`, when a chat ends, and before compression, it sends the turns since the last time to `nota digest --stdin`, then asks Hermes's model for at most 5 facts and adds or corrects them with `nota fact`. Scheduled runs and subagents write nothing.
   - Turns wait in memory until then, so a crash loses at most what was said since the last time. Hermes still has them in its own session store.

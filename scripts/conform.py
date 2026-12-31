@@ -466,6 +466,13 @@ def rules_and_harness_wrapping(home):
         {"injectSteps": [{"systemMessage": {"systemMessage": rules}}]},
     )
 
+    # Pi's agent has a tool instead of a shell command, which its sandbox may lack.
+    pi = home.prints("rules", "--harness", "pi")
+    includes(pi, ": aster, clio, Tern. ")
+    includes(pi, "`memory` action `card`")
+    equal("`nota" in pi, False)
+    equal(pi.count("\n"), rules.count("\n"))
+
 
 # Search & open
 
