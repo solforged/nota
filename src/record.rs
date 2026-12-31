@@ -155,7 +155,7 @@ fn vault_notes(dir: &Path, is_root: bool, out: &mut Vec<PathBuf>) {
         if name.starts_with('.') {
             continue;
         }
-        if is_root && matches!(name.as_ref(), "data" | "vocabulary" | "spool") {
+        if is_root && matches!(name.as_ref(), "data" | "vocabulary" | "spool" | "notes") {
             continue;
         }
         if path.is_dir() {
@@ -938,7 +938,8 @@ mod tests {
                     ".gemini/antigravity-cli/brain/92c95616-0e68-445b-ba4c-f41714e8f392/.system_generated/logs/transcript.jsonl",
                     agy,
                 ),
-                ("wiki/notes/a.md", "# A\n\nA zebra note"),
+                ("wiki/daily/2026-12-19.md", "# 2026-12-19\n\nA zebra note"),
+                ("wiki/notes/a.md", "# A\n\nzebra indexed separately"),
                 ("wiki/data/ignore.md", "zebra data"),
                 ("wiki/.obsidian/ignore.md", "zebra hidden"),
             ],

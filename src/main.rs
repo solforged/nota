@@ -3,6 +3,7 @@
 
 mod digest;
 mod fsrs;
+mod index;
 mod record;
 mod store;
 mod wiki;
@@ -23,14 +24,17 @@ use fsrs::{
     CardStage, FsrsConfig, Rating, ReviewEvent, count_reviewed_on_day, format_duration,
     last_active_review_ts, preview_intervals, replay_events, step,
 };
+use index::{SearchFilter, SearchHit, WikiIndex};
 use record::{FIND_HEADER, Places, short_id};
 use store::{
     Body, By, CARD_MAX, Card, DECK_MAX, Entries, Entry, Fact, LINE_MAX, Log, Name, QUOTE_MAX, Save,
     State, Store, TAG_MAX, multiline, one_line,
 };
-use wiki::{DocStatus, NoteFilter, NoteMatch, Severity, WakeMode};
+use wiki::{DocStatus, Severity, WakeMode};
 
 const HITS: usize = 10;
+const MIXED_NOTE_LIMIT: usize = 10;
+const FILTERED_NOTE_LIMIT: usize = 20;
 const COMPILER_STALE_HOURS: i64 = 48;
 /// Bytes of learned facts shown at session start.
 const FACTS_MAX: usize = 3_500;
@@ -60,17 +64,21 @@ enum Command {
     Review(ReviewArgs),
     /// Extract scrubbed conversational digests from local sessions into data/digest/
     Digest(DigestArgs),
-    /// Deterministically render glossary.md, daily logs, notes/index.md, and bounded root index.md
+    /// Deterministically render glossary.md, daily logs, and bounded root index.md
     Render,
-    /// Validate OKF v0.3 frontmatter, strict relative links, tag/title hygiene, and staleness
+    /// Validate OKF v0.3 frontmatter, strict relative links, tag/title/parent hygiene, and staleness
     Check(CheckArgs),
     /// Generate a collision-free UTC Denote timestamp ID (optionally with a slugged filename)
     Id(IdArgs),
-    /// Search past sessions, flat wiki notes (with --tag/--type/--status/--unmapped), logs, facts, saves, cards, and names
+    /// Search past sessions, flat wiki notes (BM25 + --under/--tag/--type/--status/--unmapped), logs, facts, saves, cards, and names
     Find(FindArgs),
-    /// Show a search result, saved item, log entry, card, or name in full
+    /// Inspect the wiki link graph, recursive Map tree, backlinks, neighborhoods, hubs, tags, and cross-domain bridges
+    Graph(GraphCmd),
+    /// Rebuild the host-local SQLite FTS5 and link-graph cache for notes/
+    Reindex,
+    /// Show a search result, wiki note (by path or Denote ID), saved item, log entry, card, or name in full
     Open {
-        /// A pointer from `nota find`, the ID of a saved item, log entry, fact, or card, or a name
+        /// A pointer from `nota find`, a wiki note path or Denote ID, the ID of a saved item, log entry, fact, or card, or a name
         what: String,
         /// Messages to show before and after
         #[arg(short = 'C', long, default_value_t = 0)]
@@ -374,8 +382,14 @@ struct IdArgs {
 
 #[derive(Args)]
 struct FindArgs {
-    /// Words to look for; optional when filtering wiki notes with --tag/--type/--status/--unmapped
+    /// Words to look for; optional when filtering wiki notes with --notes/--under/--tag/--type/--status/--unmapped
     words: Vec<String>,
+    /// Restrict results to wiki notes in notes/ (skip sessions, logs, saves, cards, and names)
+    #[arg(long)]
+    notes: bool,
+    /// Filter wiki notes to those reachable under a Domain or Cluster Map (ID, path, or title)
+    #[arg(long = "under", value_name = "MAP")]
+    under: Option<String>,
     /// Filter wiki notes by YAML tag (repeatable; all must match)
     #[arg(long = "tag", value_name = "TAG")]
     tags: Vec<String>,
@@ -388,6 +402,74 @@ struct FindArgs {
     /// Show only unmapped wiki notes (unreachable from any map, project, or investigation)
     #[arg(long)]
     unmapped: bool,
+    /// Maximum number of wiki note matches to display (defaults to 10 mixed, 20 wiki-filtered)
+    #[arg(long, value_name = "N", conflicts_with = "all")]
+    limit: Option<usize>,
+    /// Show all matching wiki notes without truncation
+    #[arg(long)]
+    all: bool,
+}
+
+#[derive(Args)]
+struct GraphCmd {
+    #[command(subcommand)]
+    action: GraphAction,
+}
+
+#[derive(Subcommand)]
+enum GraphAction {
+    /// Print the indented recursive Map tree with transitive counts
+    Maps {
+        /// Optional root Map to display subtree under (ID, path, or title)
+        #[arg(long, value_name = "MAP")]
+        under: Option<String>,
+    },
+    /// Show incoming links to a note
+    Backlinks {
+        /// Target note (path, Denote ID, slug, or title)
+        note: String,
+    },
+    /// Show incoming and outgoing neighborhood of a note (1-hop or 2-hop)
+    Neighbors {
+        /// Target note (path, Denote ID, slug, or title)
+        note: String,
+        /// Neighborhood depth (1 or 2)
+        #[arg(long, default_value_t = 1)]
+        depth: usize,
+    },
+    /// List top notes by incoming backlink count
+    Hubs {
+        /// Restrict to notes under a Domain or Cluster Map
+        #[arg(long, value_name = "MAP")]
+        under: Option<String>,
+        /// Restrict to notes carrying this tag
+        #[arg(long, value_name = "TAG")]
+        tag: Option<String>,
+        /// Restrict to notes of this YAML type
+        #[arg(long = "type", value_name = "TYPE")]
+        doc_type: Option<String>,
+        /// Maximum hubs to list
+        #[arg(long, default_value_t = 15)]
+        limit: usize,
+    },
+    /// Show tag frequency table across notes/
+    Tags {
+        /// Restrict to notes under a Domain or Cluster Map
+        #[arg(long, value_name = "MAP")]
+        under: Option<String>,
+        /// Maximum tags to list
+        #[arg(long, default_value_t = 30, conflicts_with = "all")]
+        limit: usize,
+        /// Show all tags
+        #[arg(long)]
+        all: bool,
+    },
+    /// List notes whose links bridge two or more distinct top-level Domains
+    Bridges {
+        /// Maximum bridge notes to list
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
 }
 
 #[derive(Args)]
@@ -538,8 +620,23 @@ fn main() -> Result<()> {
             "{}\n",
             wiki::next_denote_id(&vault, Timestamp::now(), args.slug.as_deref())?
         ),
-        Some(Command::Find(args)) => find(&store, &places, &vault, args)?,
-        Some(Command::Open { what, context }) => open(&store, &places, &what, context)?,
+        Some(Command::Find(args)) => find(&store, &places, &home, &vault, args)?,
+        Some(Command::Graph(cmd)) => graph_cmd(&home, &vault, cmd)?,
+        Some(Command::Reindex) => {
+            let stats = WikiIndex::rebuild(&home, &vault)?;
+            let note_noun = if stats.notes == 1 { "note" } else { "notes" };
+            let link_noun = if stats.links == 1 { "link" } else { "links" };
+            format!(
+                "reindexed {} {note_noun}, {} {link_noun} in {} ms ({})\n",
+                stats.notes,
+                stats.links,
+                stats.elapsed_ms,
+                stats.db_path.display()
+            )
+        }
+        Some(Command::Open { what, context }) => {
+            open(&store, &places, &home, &vault, &what, context)?
+        }
         Some(Command::Rules {
             subagent,
             harness,
@@ -713,6 +810,17 @@ fn reminder(store: &Store, vault: &Path, today: Date, now: Timestamp) -> Result<
         if report.stale_pages > 0 {
             bits.push(format!("{} stale", report.stale_pages));
         }
+        if report.unmapped_notes > 0 {
+            bits.push(format!("{} unmapped", report.unmapped_notes));
+        }
+        if report.oversized_maps > 0 {
+            let noun = if report.oversized_maps == 1 {
+                "oversized map"
+            } else {
+                "oversized maps"
+            };
+            bits.push(format!("{} {noun}", report.oversized_maps));
+        }
         if !bits.is_empty() {
             let _ = writeln!(out, "Wiki: {} (`nota check` / `/tend`).", bits.join(", "));
         }
@@ -788,7 +896,7 @@ const SHELL: Calls = Calls {
     waiting: "`nota` lists what's waiting",
     follow_up: "`nota save <id>` with `--done`, `--drop`, or `--later <date>`",
     note_name: "`nota id --slug <slug>`",
-    find_notes: "`nota find --tag <tag> --type <type> --unmapped`",
+    find_notes: "`nota find --notes/--under/--tag/--type/--unmapped` or `nota graph {maps,neighbors,backlinks,hubs,tags,bridges}`",
     check: "`nota check`",
 };
 
@@ -893,7 +1001,7 @@ fn main_agent_rules(calls: &Calls) -> String {
 - Asked to save something for later? Do that the same way: {save}. Save only what the user asks you to.
 - Asked to make a flash card? Use {card}.
 - The user may be shown a saved item, due-card count, compiler status, or draft wiki count when a session starts; you aren't. If they mention a saved item, {waiting}. Then {follow_up} (in three days, unless they say).
-- Personal OKF v0.3 wiki lives in `$MEMORY_DIR` (`~/wiki`). All knowledge notes live flat in `notes/` with Denote filenames ({note_name}), YAML `title:`, `type:`, and `tags:`, and relative Markdown links (never `[[wikilinks]]`). Start from the Maps and Tag Atlas in `index.md` or query via {find_notes}; edit wiki Markdown directly only when asked or during `/tend`, then verify with {check}.
+- Personal OKF v0.3 wiki lives in `$MEMORY_DIR` (`~/wiki`). All knowledge notes live flat in `notes/` with Denote filenames ({note_name}), YAML `title:`, `type:`, `tags:`, optional `parent:` on `type: map`, and relative Markdown links (never `[[wikilinks]]`). Start from the Domains and Tag Atlas in `index.md` or query via {find_notes}; edit wiki Markdown directly only when asked or during `/tend`, then verify with {check}.
 "
     )
 }
@@ -1709,25 +1817,166 @@ fn show_card(entry: &Entry, card: &Card, stage: CardStage, now: Timestamp) -> St
     out
 }
 
-fn format_note_match(m: &NoteMatch) -> String {
-    let doc_type = m.doc_type.as_deref().unwrap_or("-");
-    let status = m.status.map(|s| s.label()).unwrap_or("-");
-    let mapped = if m.mapped { "" } else { " unmapped" };
-    let tags = if m.tags.is_empty() {
+fn format_search_hit(hit: &SearchHit) -> String {
+    let doc_type = hit.doc_type.as_deref().unwrap_or("-");
+    let status = hit.status.map(|s| s.label()).unwrap_or("-");
+    let mapped = if hit.mapped { "" } else { " unmapped" };
+    let tags = if hit.tags.is_empty() {
         String::new()
     } else {
-        format!(" [{}]", m.tags.join(", "))
+        format!(" [{}]", hit.tags.join(", "))
     };
-    format!(
+    let mut line = format!(
         "{}  {doc_type}  {status}  in:{} out:{}{mapped}  {}{tags}",
-        m.rel.display(),
-        m.in_degree,
-        m.out_degree,
-        m.title
-    )
+        hit.rel_path, hit.in_degree, hit.out_degree, hit.title
+    );
+    if let Some(snippet) = &hit.snippet {
+        let _ = write!(line, "\n    {snippet}");
+    }
+    line
 }
 
-fn find(store: &Store, places: &Places, vault: &Path, args: FindArgs) -> Result<String> {
+fn graph_cmd(home: &Path, vault: &Path, cmd: GraphCmd) -> Result<String> {
+    let idx = WikiIndex::open_synced(home, vault)?;
+    let mut out = String::new();
+    match cmd.action {
+        GraphAction::Maps { under } => {
+            let nodes = idx.graph_maps(under.as_deref())?;
+            if nodes.is_empty() {
+                return Ok("no maps found\n".into());
+            }
+            for node in nodes {
+                let indent = "  ".repeat(node.depth);
+                let note_noun = if node.scoped_notes == 1 {
+                    "note"
+                } else {
+                    "notes"
+                };
+                let counts = if node.child_maps > 0 {
+                    let map_noun = if node.child_maps == 1 { "map" } else { "maps" };
+                    format!(
+                        "{} {map_noun} · {} {note_noun}",
+                        node.child_maps, node.scoped_notes
+                    )
+                } else {
+                    format!("{} {note_noun}", node.scoped_notes)
+                };
+                let _ = writeln!(
+                    out,
+                    "{indent}- {} ({counts})  [{}]",
+                    node.title, node.rel_path
+                );
+            }
+        }
+        GraphAction::Backlinks { note } => {
+            let (target_rel, target_title, links) = idx.graph_backlinks(&note)?;
+            let _ = writeln!(out, "{}  ({target_rel})", target_title);
+            let _ = writeln!(out, "Backlinks ({}):", links.len());
+            for item in links {
+                let t = item.doc_type.as_deref().unwrap_or("-");
+                let _ = writeln!(
+                    out,
+                    "  {}  {t}  in:{} out:{}  {}",
+                    item.rel_path, item.in_degree, item.out_degree, item.title
+                );
+            }
+        }
+        GraphAction::Neighbors { note, depth } => {
+            if depth == 0 || depth > 2 {
+                bail!("--depth must be 1 or 2");
+            }
+            let report = idx.graph_neighbors(&note, depth)?;
+            let t = report.target_type.as_deref().unwrap_or("-");
+            let _ = writeln!(
+                out,
+                "{}  [{t}]  ({})",
+                report.target_title, report.target_rel
+            );
+            let _ = writeln!(out, "\nIncoming ({}):", report.incoming.len());
+            for item in &report.incoming {
+                let it = item.doc_type.as_deref().unwrap_or("-");
+                let _ = writeln!(
+                    out,
+                    "  {}  {it}  in:{} out:{}  {}",
+                    item.rel_path, item.in_degree, item.out_degree, item.title
+                );
+            }
+            let _ = writeln!(out, "\nOutgoing ({}):", report.outgoing.len());
+            for item in &report.outgoing {
+                let it = item.doc_type.as_deref().unwrap_or("-");
+                let _ = writeln!(
+                    out,
+                    "  {}  {it}  in:{} out:{}  {}",
+                    item.rel_path, item.in_degree, item.out_degree, item.title
+                );
+            }
+            if depth >= 2 {
+                let _ = writeln!(out, "\nSecond-hop ({}):", report.second_hop.len());
+                for item in &report.second_hop {
+                    let it = item.doc_type.as_deref().unwrap_or("-");
+                    let _ = writeln!(
+                        out,
+                        "  {}  {it}  via:{} in:{}  {}",
+                        item.rel_path, item.shared, item.in_degree, item.title
+                    );
+                }
+            }
+        }
+        GraphAction::Hubs {
+            under,
+            tag,
+            doc_type,
+            limit,
+        } => {
+            let hubs =
+                idx.graph_hubs(under.as_deref(), tag.as_deref(), doc_type.as_deref(), limit)?;
+            for item in hubs {
+                let t = item.doc_type.as_deref().unwrap_or("-");
+                let tags = if item.tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", item.tags.join(", "))
+                };
+                let _ = writeln!(
+                    out,
+                    "{}  {t}  in:{} out:{}  {}{tags}",
+                    item.rel_path, item.in_degree, item.out_degree, item.title
+                );
+            }
+        }
+        GraphAction::Tags { under, limit, all } => {
+            let cap = (!all).then_some(limit);
+            let tags = idx.graph_tags(under.as_deref(), cap)?;
+            for (tag, count) in tags {
+                let _ = writeln!(out, "{count:>4}  {tag}");
+            }
+        }
+        GraphAction::Bridges { limit } => {
+            let bridges = idx.graph_bridges(limit)?;
+            for item in bridges {
+                let t = item.doc_type.as_deref().unwrap_or("-");
+                let _ = writeln!(
+                    out,
+                    "{}  {t}  edges:{} in:{}  {}  [{}]",
+                    item.rel_path,
+                    item.cross_edges,
+                    item.in_degree,
+                    item.title,
+                    item.domains.join(" ↔ ")
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn find(
+    store: &Store,
+    places: &Places,
+    home: &Path,
+    vault: &Path,
+    args: FindArgs,
+) -> Result<String> {
     let words: Vec<String> = args
         .words
         .iter()
@@ -1741,34 +1990,59 @@ fn find(store: &Store, places: &Places, vault: &Path, args: FindArgs) -> Result<
             None => bail!("invalid --status `{raw}` (expected draft, stable, or deprecated)"),
         },
     };
-    let has_note_filters = !args.tags.is_empty()
+    let has_note_filters = args.notes
+        || args.under.is_some()
+        || !args.tags.is_empty()
         || args.doc_type.is_some()
         || parsed_status.is_some()
         || args.unmapped;
     if words.is_empty() && !has_note_filters {
-        bail!("nothing to look for (pass words, or --tag/--type/--status/--unmapped)");
+        bail!(
+            "nothing to look for (pass words, or --notes/--under/--tag/--type/--status/--unmapped)"
+        );
     }
 
-    let note_matches = wiki::query_notes(
-        vault,
-        &NoteFilter {
+    let note_limit = if args.all {
+        None
+    } else if let Some(n) = args.limit {
+        Some(n)
+    } else if has_note_filters {
+        Some(FILTERED_NOTE_LIMIT)
+    } else {
+        Some(MIXED_NOTE_LIMIT)
+    };
+
+    let wiki_result = if vault.join(wiki::NOTES_DIR).exists() {
+        let idx = WikiIndex::open_synced(home, vault)?;
+        idx.search(&SearchFilter {
             words: words.clone(),
             tags: args.tags,
             doc_type: args.doc_type,
             status: parsed_status,
             unmapped_only: args.unmapped,
-        },
-    )?;
+            under_map: args.under,
+            limit: note_limit,
+        })?
+    } else {
+        index::SearchResult {
+            total: 0,
+            hits: Vec::new(),
+        }
+    };
 
     if has_note_filters {
-        let noun = if note_matches.len() == 1 {
+        let noun = if wiki_result.total == 1 {
             "note"
         } else {
             "notes"
         };
-        let mut out = format!("{FIND_HEADER} {} {noun}\n", note_matches.len());
-        for m in &note_matches {
-            let _ = writeln!(out, "{}", format_note_match(m));
+        let mut out = format!("{FIND_HEADER} {} {noun}", wiki_result.total);
+        if wiki_result.hits.len() < wiki_result.total {
+            let _ = write!(out, "; showing {}", wiki_result.hits.len());
+        }
+        out.push('\n');
+        for hit in &wiki_result.hits {
+            let _ = writeln!(out, "{}", format_search_hit(hit));
         }
         return Ok(out);
     }
@@ -1796,9 +2070,25 @@ fn find(store: &Store, places: &Places, vault: &Path, args: FindArgs) -> Result<
     if found.hits.len() < found.total {
         let _ = write!(out, "; showing {}", found.hits.len());
     }
+    if wiki_result.total > 0 {
+        let noun = if wiki_result.total == 1 {
+            "wiki note"
+        } else {
+            "wiki notes"
+        };
+        let _ = write!(out, " (+ {} {noun})", wiki_result.total);
+    }
     out.push('\n');
-    for m in &note_matches {
-        let _ = writeln!(out, "{}", format_note_match(m));
+    for hit in &wiki_result.hits {
+        let _ = writeln!(out, "{}", format_search_hit(hit));
+    }
+    let overflow = wiki_result.total.saturating_sub(wiki_result.hits.len());
+    if overflow > 0 {
+        let _ = writeln!(
+            out,
+            "... +{overflow} more wiki notes (use `nota find --notes --limit {} ...`)",
+            wiki_result.total
+        );
     }
     for (entry, name) in entries.names().filter(|(entry, name)| {
         has_all(&format!("{} {} {}", entry.id, name.is, name.also.join(" ")))
@@ -1868,7 +2158,14 @@ fn find(store: &Store, places: &Places, vault: &Path, args: FindArgs) -> Result<
     Ok(out)
 }
 
-fn open(store: &Store, places: &Places, what: &str, context: usize) -> Result<String> {
+fn open(
+    store: &Store,
+    places: &Places,
+    home: &Path,
+    vault: &Path,
+    what: &str,
+    context: usize,
+) -> Result<String> {
     let entries = store.load()?;
     if let Some((entry, save)) = entries.save(what) {
         return Ok(show_save(entry, save));
@@ -1897,6 +2194,19 @@ fn open(store: &Store, places: &Places, what: &str, context: usize) -> Result<St
         Some((id, line.parse::<usize>().ok()?, turn))
     });
     let Some((id, line, turn)) = pointer else {
+        if vault.join(wiki::NOTES_DIR).exists() {
+            let idx = WikiIndex::open_synced(home, vault)?;
+            if let Some(rel) = idx.resolve_for_open(what)? {
+                let abs = vault.join(&rel);
+                let content = std::fs::read_to_string(&abs)
+                    .with_context(|| format!("reading {}", abs.display()))?;
+                let mut out = format!("# {rel}\n\n{content}");
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                return Ok(out);
+            }
+        }
         bail!("{what} is not a pointer, a saved item, a log entry, a fact, a card, or a name");
     };
     if id.contains('/') {
@@ -2023,7 +2333,7 @@ mod tests {
         assert!(text.contains("1 card due (`nota review`)."));
         assert!(text.contains("Wiki compiler failed on amarna"));
         assert!(text.contains("omp timed out"));
-        assert!(text.contains("Wiki: 1 draft page (`nota check` / `/tend`)."));
+        assert!(text.contains("Wiki: 1 draft page, 1 unmapped (`nota check` / `/tend`)."));
     }
 
     #[test]

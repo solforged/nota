@@ -5,8 +5,8 @@ Memory for one person and the agents they work with, stored in one Obsidian-Sync
 It combines three layers in one binary:
 
 1. **Append-only structured logs (OptMem pattern):** local names (`nota name`), high-signal milestones (`nota log`), facts learned about the user (`nota fact`), explicit saved items (`nota save`), and FSRS-4.5 flash cards (`nota card`, `nota review`).
-2. **Cross-host scrubbed digests & deterministic daily views:** periodic `nota digest` extracts compact user/assistant conversational text across `omp`, Pi, Claude Code, and Antigravity; `nota render` deterministically builds `glossary.md`, `daily/YYYY-MM-DD.md`, `notes/index.md`, and the bounded altitude-based root `index.md`.
-3. **Flat Denote OKF v0.3 wiki:** all durable knowledge notes live flat inside `notes/` (`YYYYMMDDTHHMMSS--slug.md`, minted with `nota id`) with orthogonal YAML `title:`, `type:` (`map`, `claim`, `debate`, `reference`, `project`, `investigation`, `concept`, `entity`), and `tags:`, validated by `nota check`, queried with `nota find --tag/--type/--status/--unmapped`, drafted by a single-host compiler (`amarna`), and curated via `/tend`.
+2. **Cross-host scrubbed digests & deterministic daily views:** periodic `nota digest` extracts compact user/assistant conversational text across `omp`, Pi, Claude Code, and Antigravity; `nota render` deterministically builds `glossary.md`, `daily/YYYY-MM-DD.md`, `daily/index.md`, and the bounded $O(1)$ root `index.md`.
+3. **Flat Denote OKF v0.3 wiki + local SQLite FTS5 & graph index:** all durable knowledge notes live flat inside `notes/` (`YYYYMMDDTHHMMSS--slug.md`, minted with `nota id`) with orthogonal YAML `title:`, `type:` (`map`, `claim`, `debate`, `reference`, `project`, `investigation`, `concept`, `entity`), `tags:`, and optional `parent:` on `type: map` notes to build recursive Domain → Cluster Map hierarchies. A disposable, host-local SQLite + FTS5 + directed-link-graph cache (`$XDG_CACHE_HOME/nota/wiki-<hash>.db`, never synced) transparently powers BM25-ranked `nota find`, `nota graph {maps, backlinks, neighbors, hubs, tags, bridges}`, and `nota open <denote-id>`, while `nota check` validates live Markdown directly from disk.
 
 ## Storage
 
@@ -18,7 +18,7 @@ It combines three layers in one binary:
   now.md                            Current focus and active threads
   glossary.md                       Deterministically rendered local names (`type: entity`)
   library.base                      Multi-view Obsidian Base over `notes/` (ignored by `nota check`)
-  notes/                            One flat Denote drawer (`YYYYMMDDTHHMMSS--slug.md` + off-wake `index.md`)
+  notes/                            One flat Denote drawer (`YYYYMMDDTHHMMSS--slug.md`; no generated `notes/index.md`)
   daily/YYYY-MM-DD.md               Deterministically rendered daily activity logs (+ `daily/index.md`)
   assets/                           Images, SVGs, and manuscript plates
   data/
@@ -28,7 +28,9 @@ It combines three layers in one binary:
     state/compiler-status.json      single-writer compiler watermarks and health status
 ```
 
-Root `index.md` stays bounded for waking agents (`INDEX_MAX` = 4,500 bytes): `nota render` emits `## Orientation`, curated `## Maps` (with outgoing link counts), active `## Projects` and `## Investigations`, a `## Tag atlas` (top tags with counts), `## Graph health` (emergent high-backlink hubs and unmapped count), and recent daily logs. The complete catalog grouped by `type:`, plus `## Unmapped`, `## Tag index`, and `## Deprecated`, lives off the wake path in `notes/index.md`. Directed graph reachability from root entry points (`map`, `project`, `investigation`) defines whether a note in `notes/` is mapped or unmapped.
+Root `index.md` stays permanently $O(1)$-bounded for waking agents (`INDEX_MAX` = 4,500 bytes): `nota render` emits `## Orientation` (linking `library.base` and live note count), top-level `## Domains` (root `type: map` notes without `parent:`, with transitive `(K maps · N notes)` counts and ≤100-char descriptions), recency-capped `## Projects` and `## Investigations` (top 8 each), a `## Tag atlas` (top 20 tags), `## Graph health` (top 5 emergent backlink hubs and unmapped count), and recent daily logs. Generated `notes/index.md` is retired to avoid linear Obsidian Sync churn; Obsidian uses Domain Maps + `library.base`, while agents and terminal workflows query `$XDG_CACHE_HOME/nota/wiki-<hash>.db` via `nota find` and `nota graph` (rebuilt cleanly via `nota reindex`).
+
+Directed graph reachability from live root entry points (`map`, `project`, `investigation`) defines whether a note in `notes/` is mapped or unmapped. Domain/Map scope (`--under <map>`, Domain counts, and cross-Domain `nota graph bridges`) covers live non-map notes linked directly by a map or any of its `parent:`-descendant maps, preventing cross-cluster leaf bridges from leaking counts across Domains.
 
 The vault is `$NOTA_DIR`, else `$MEMORY_DIR`, else `~/wiki`.
 
@@ -90,7 +92,7 @@ An `undo` event cancels the matching `(card_id, target_ts)` review event before 
 - Internal links must be standard relative Markdown links pointing to existing files inside the vault; `[[wikilinks]]` and leading-`/` internal links are rejected.
 - Reviews use OKF's `verified` list of `{by, at}` events (a single mapping is accepted). An event is current when its `at` is at or after `generated.at` (or when `generated` is absent); Nota also compares `updated_at`. Events missing `by` or `at` are ignored with a warning.
 - The old `verified_at`, `verified_by`, and `trust` keys are errors; replace them with `verified`.
-- Trust expiry (a verified page with no current event), `stale_after` dates before today, deprecated pages without `superseded_by`, missing YAML `title:` or `title:`/`# ` heading drift inside `notes/`, non-kebab-case or `type:`-duplicating YAML `tags:`, and stray Markdown files in legacy category folders (`projects/`, `concepts/`, `entities/`, `investigations/`, `interests/`) are reported as warnings (or errors under `--strict`).
+- Trust expiry (a verified page with no current event), `stale_after` dates before today, deprecated pages without `superseded_by`, `parent:` on non-map notes, missing YAML `title:` or `title:`/`# ` heading drift inside `notes/`, non-kebab-case or `type:`-duplicating YAML `tags:`, and stray Markdown files in legacy category folders (`projects/`, `concepts/`, `entities/`, `investigations/`, `interests/`) are reported as warnings (or errors under `--strict`). Invalid, missing, non-map, or cyclic `parent:` targets on `type: map` notes are errors.
 - Rendered `daily/` and root `glossary.md` pages stamp `generated.by` with the active harness and model type (for example `omp/deepseek-v4.1-flash`), reusing the newest local session transcript when a render has no live session, such as the periodic timer.
 
 ## Harness contract
@@ -105,5 +107,5 @@ An `undo` event cancels the matching `(card_id, target_ts)` review event before 
   - After 30 quiet minutes, on `/new`, when a chat ends, and before compression, it sends the turns since the last time to `nota digest --stdin`, then asks Hermes's model for at most 5 facts and adds or corrects them with `nota fact`. Scheduled runs and subagents write nothing.
   - Turns wait in memory until then, so a crash loses at most what was said since the last time. Hermes still has them in its own session store.
   - If nota or the model fails, Hermes says so, right away on the command line and with the next message elsewhere, and never falls back to its built-in store.
-- **Human (`nota reminder`):** shown quietly at the start of a new interactive session outside the agent's context (rotating waiting save, due FSRS cards, compiler failures or >48h staleness from `data/state/compiler-status.json`, and pending `draft`/stale/changed-since-verified wiki pages). Costs zero tokens.
+- **Human (`nota reminder`):** shown quietly at the start of a new interactive session outside the agent's context (rotating waiting save, due FSRS cards, compiler failures or >48h staleness from `data/state/compiler-status.json`, and pending `draft`/stale/changed-since-verified/unmapped/oversized-map wiki counts). Costs zero tokens.
 - **Escape hatch:** `NOTA_DISABLE=1` or `MEMO_DISABLE=1` silences harness hooks and refuses interactive commands.

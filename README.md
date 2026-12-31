@@ -1,8 +1,8 @@
 # Nota
 
-Personal memory and OKF v0.3 LLM-wiki tooling for one person and the agents they work with: conflict-free append logs (`name`, `log`, `fact`, `save`, `card`), FSRS-4.5 flash cards, live transcript search, scrubbed cross-host session digests, deterministic Markdown rendering (`glossary.md`, `daily/`, `notes/index.md`, and bounded altitude-based `index.md`), Denote timestamp IDs (`nota id`), tag/type/graph queries (`nota find`), and structural OKF v0.3 validation.
+Personal memory and OKF v0.3 LLM-wiki tooling for one person and the agents they work with: conflict-free append logs (`name`, `log`, `fact`, `save`, `card`), FSRS-4.5 flash cards, live transcript search, scrubbed cross-host session digests, deterministic Markdown rendering (`glossary.md`, `daily/`, and bounded $O(1)$ root `index.md` with recursive `parent:` Domain Maps), Denote timestamp IDs (`nota id`), host-local SQLite FTS5 BM25 search and link-graph queries (`nota find`, `nota graph`, `nota reindex`), and structural OKF v0.3 validation.
 
-Everything lives in one Obsidian-Sync-backed folder (`~/wiki`, overrideable with `NOTA_DIR` or `MEMORY_DIR`) with zero database and zero external runtime dependencies.
+Everything canonical lives in plain text inside one Obsidian-Sync-backed folder (`~/wiki`, overrideable with `NOTA_DIR` or `MEMORY_DIR`), paired with a disposable, non-synced host-local SQLite FTS5 cache under `$XDG_CACHE_HOME/nota/`.
 
 ## Commands
 
@@ -34,12 +34,20 @@ nota review --undo c-7k2m                         # undo the latest review for a
 nota digest                                       # extract scrubbed local session digests
 nota digest --stdin < chat.json                   # digest part of a chat sent by a harness
 nota id [--slug toledo-demand]                    # collision-free UTC Denote ID / filename
-nota render                                       # render glossary.md, daily/, notes/index.md, and bounded index.md
-nota check [--strict]                             # validate OKF v0.3 frontmatter, links, tags, titles, and trust
+nota render                                       # render glossary.md, daily/, and bounded root index.md
+nota check [--strict]                             # validate OKF v0.3 frontmatter, links, map parents, tags, and trust
+nota reindex                                      # rebuild host-local SQLite FTS5 + link graph cache
 
-nota find porson license                          # search sessions, synced digests, flat notes, and entries
-nota find --tag medieval --type debate            # filter notes/ by YAML tags, type, status, or --unmapped
-nota open 01a29b86-1160:216 -C 2                  # open a pointer, save, log, fact, card, or name
+nota find porson license                          # mixed BM25 wiki search + sessions, digests, logs, saves, cards, names
+nota find --notes --under "Medieval Europe" --type debate --limit 20
+nota find --tag medieval --unmapped
+nota graph maps [--under "Medieval Europe"]       # indented recursive Map tree with transitive counts
+nota graph backlinks 20261231T033208              # incoming links to a note
+nota graph neighbors 20261231T033208 --depth 2    # 1-hop and 2-hop neighborhood
+nota graph hubs [--under <map>] [--tag <tag>]     # top backlinked notes
+nota graph tags [--under <map>] [--all]           # tag frequency table
+nota graph bridges                                # notes bridging 2+ top-level Domains
+nota open 20261231T033213                         # open a wiki note, pointer, save, log, fact, card, or name
 ```
 
 Harnesses call hidden `nota rules [--mode auto|thin|rich] [--subagent] [--harness claude|agy|hermes|pi]` and `nota reminder`. The single-host background compiler calls hidden `nota compile-pack` and `nota compile-finish`. Set `NOTA_DISABLE=1` (or `MEMO_DISABLE=1`) to disable `nota` in a session.

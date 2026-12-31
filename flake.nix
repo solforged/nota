@@ -30,6 +30,15 @@
             ];
           };
           cargoLock.lockFile = ./Cargo.lock;
+          # nixpkgs cargo-setup-hook forces pkg-config globally; override so
+          # rusqlite uses its bundled SQLite+FTS5 amalgamation consistently
+          # across Linux and macOS targets.
+          preBuild = ''
+            export LIBSQLITE3_SYS_USE_PKG_CONFIG=0
+          '';
+          preCheck = ''
+            export LIBSQLITE3_SYS_USE_PKG_CONFIG=0
+          '';
           meta = {
             description = "Names, saved items, FSRS cards, and past sessions";
             license = lib.licenses.mit;

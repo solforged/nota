@@ -497,7 +497,8 @@ def search_covers_all_harnesses_notes_names_saves_and_cards(home):
             "content": "zebra antigravity",
         }
     )
-    note = home.write("wiki/notes/a.md", "# A\n\nA zebra note\n", "2026-12-19T12:00:00+00:00")
+    home.write("wiki/notes/20261219T120000--zebra.md", "---\ntitle: Zebra note\ntype: claim\nstatus: draft\ntags: [animals]\n---\n\n# Zebra note\n\nA zebra note\n", "2026-12-19T12:00:00+00:00")
+    daily = home.write("wiki/daily/2026-12-19.md", "# 2026-12-19\n\nA zebra log\n", "2026-12-19T12:00:00+00:00")
     home.write("wiki/data/ignore.md", "zebra data")
     home.write("wiki/.obsidian/a.md", "zebra hidden")
     home.log(
@@ -506,12 +507,13 @@ def search_covers_all_harnesses_notes_names_saves_and_cards(home):
         card("c-0001", "What is a zebra?", "Striped equid"),
     )
     out = home.prints("find", "zebra")
-    includes(out, "nota find: 5 matches in 5 places\n")
+    includes(out, "nota find: 5 matches in 5 places (+ 1 wiki note)\n")
+    includes(out, "notes/20261219T120000--zebra.md  claim  draft  in:0 out:0 unmapped  Zebra note [animals]\n")
     includes(out, "01a2bbbb-0002:2  2026-12-21  pi-mono  you\n    zebra pi\n")
     includes(out, "- ZebraTool: A zebra tool.\n")
     includes(out, "s-0001  2026-12-22  saved: Read about zebra\n")
     includes(out, "c-0001  2026-12-22  card: What is a zebra?\n")
-    includes(out, f"{note}:3  2026-12-19  wiki  note\n    A zebra note\n")
+    includes(out, f"{daily}:3  2026-12-19  wiki  note\n    A zebra log\n")
     equal("zebra data" in out, False)
     equal("zebra hidden" in out, False)
 
@@ -738,7 +740,7 @@ def log_entries_are_recorded_searchable_and_rendered_deterministically(home):
 
     first = home.prints("render")
     includes(first, "rendered ")
-    equal(home.prints("render"), "rendered 0 updated, 5 unchanged\n")
+    equal(home.prints("render"), "rendered 0 updated, 4 unchanged\n")
 
     # Daily log preserves manual prose outside markers across re-renders.
     daily_path = home.root / "wiki/daily/2026-12-29.md"
@@ -746,7 +748,7 @@ def log_entries_are_recorded_searchable_and_rendered_deterministically(home):
     includes(daily_text, "Unified fleet on nix-config [fleet, nix]")
     includes(daily_text, "[Nix config](../notes/20261229T120000--nix-config.md) (`stable`)")
     daily_path.write_text(daily_text + "\n## Manual note\n\nHandwritten context.\n")
-    equal(home.prints("render"), "rendered 0 updated, 5 unchanged\n")
+    equal(home.prints("render"), "rendered 0 updated, 4 unchanged\n")
     includes(daily_path.read_text(), "Handwritten context.")
 
     includes((home.root / "wiki/glossary.md").read_text(), "- **Amarna** — Bare-metal NixOS workstation. (`~/src/nix-config`)")
@@ -754,10 +756,74 @@ def log_entries_are_recorded_searchable_and_rendered_deterministically(home):
     includes(root_index, 'okf_version: "0.3"')
     includes(root_index, "## Projects (1)")
     includes(root_index, "`fleet` (1)")
-    includes((home.root / "wiki/notes/index.md").read_text(), "## Projects (1)")
+    equal((home.root / "wiki/notes/index.md").exists(), False)
     includes(home.prints("find", "--tag", "nix", "--type", "project"), "Nix config")
     denote = home.prints("id", "--slug", "Toledo Demand!").strip()
     equal(bool(re.fullmatch(r"\d{8}T\d{6}--toledo-demand\.md", denote)), True)
+    includes(home.prints("check", "--strict"), "0 errors, 0 warnings")
+
+
+@case
+def hierarchical_maps_fts5_search_graph_commands_and_open(home):
+    home.write("wiki/library.base", "filters:\n  and:\n    - file.inFolder(\"notes\")\n")
+    home.write(
+        "wiki/notes/20261231T010000--medieval-domain.md",
+        "---\ntitle: Medieval Europe\ntype: map\nstatus: draft\ntags: [medieval]\ndescription: Top-level domain for medieval Mediterranean clusters.\n---\n\n# Medieval Europe\n\n- [Hohenstaufen Sicily](./20261231T010001--sicily-map.md)\n",
+    )
+    home.write(
+        "wiki/notes/20261231T010001--sicily-map.md",
+        "---\ntitle: Hohenstaufen Sicily\ntype: map\nstatus: draft\nparent: 20261231T010000--medieval-domain.md\ntags: [medieval, sicily]\ndescription: Norman and Hohenstaufen Sicily.\n---\n\n# Hohenstaufen Sicily\n\n- [Ḥunayn ibn Isḥāq](./20261231T010002--hunayn.md)\n- [Frederick II](./20261231T010003--frederick.md)\n",
+    )
+    home.write(
+        "wiki/notes/20261231T010002--hunayn.md",
+        "---\ntitle: Ḥunayn ibn Isḥāq collation method\ntype: claim\nstatus: draft\ntags: [medieval, philology]\ndescription: Collation across al-Andalus and Baghdad.\n---\n\n# Ḥunayn ibn Isḥāq collation method\n\nCross-references [Frederick II](./20261231T010003--frederick.md) and [Hegel](./20261231T010005--hegel.md).\n",
+    )
+    home.write(
+        "wiki/notes/20261231T010003--frederick.md",
+        "---\ntitle: Frederick II in Sicily\ntype: claim\nstatus: draft\ntags: [medieval, sicily]\ndescription: Imperial court in Palermo.\n---\n\n# Frederick II in Sicily\n\nStudied texts from al-Andalus.\n",
+    )
+    home.write(
+        "wiki/notes/20261231T010004--philosophy-domain.md",
+        "---\ntitle: Philosophy\ntype: map\nstatus: draft\ntags: [philosophy]\ndescription: Modern and ancient philosophy.\n---\n\n# Philosophy\n\n- [Hegel](./20261231T010005--hegel.md)\n",
+    )
+    home.write(
+        "wiki/notes/20261231T010005--hegel.md",
+        "---\ntitle: Hegel\ntype: concept\nstatus: draft\ntags: [philosophy]\ndescription: German idealism.\n---\n\n# Hegel\n\nDialectics.\n",
+    )
+
+    home.prints("render")
+    equal((home.root / "wiki/notes/index.md").exists(), False)
+    root = (home.root / "wiki/index.md").read_text()
+    includes(root, "[Library](library.base)")
+    includes(root, "## Domains (2)")
+    includes(root, "[Medieval Europe](notes/20261231T010000--medieval-domain.md) (1 map · 2 notes)")
+    equal("Hohenstaufen Sicily" in root, False)
+
+    # FTS5 folds diacritics and handles hyphens cleanly.
+    found = home.prints("find", "--notes", "Hunayn", "al-Andalus")
+    includes(found, "nota find: 1 note\n")
+    includes(found, "20261231T010002--hunayn.md")
+
+    # --under scopes strictly to the Domain's owned maps.
+    scoped = home.prints("find", "--under", "Medieval Europe")
+    includes(scoped, "20261231T010003--frederick.md")
+    equal("20261231T010005--hegel.md" in scoped, False)
+
+    # Graph commands & open by Denote ID & reindex.
+    maps = home.prints("graph", "maps")
+    includes(maps, "- Medieval Europe (1 map · 2 notes)")
+    includes(maps, "  - Hohenstaufen Sicily (2 notes)")
+    includes(home.prints("graph", "backlinks", "20261231T010003"), "20261231T010002--hunayn.md")
+    neighbors = home.prints("graph", "neighbors", "20261231T010003", "--depth", "2")
+    includes(neighbors, "Second-hop (")
+    includes(neighbors, "20261231T010005--hegel.md")
+    includes(home.prints("graph", "hubs"), "20261231T010003--frederick.md")
+    includes(home.prints("graph", "tags", "--under", "Medieval Europe"), "sicily")
+    bridges = home.prints("graph", "bridges")
+    includes(bridges, "20261231T010002--hunayn.md")
+    includes(bridges, "[Medieval Europe ↔ Philosophy]")
+    includes(home.prints("open", "20261231T010002"), "# notes/20261231T010002--hunayn.md")
+    includes(home.prints("reindex"), "reindexed 6 notes,")
     includes(home.prints("check", "--strict"), "0 errors, 0 warnings")
 
 
