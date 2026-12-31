@@ -2,7 +2,9 @@
 //! rendering (`daily/`, `entities/glossary.md`, `index.md`), and thin/rich wake
 //! context assembly.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -1130,7 +1132,7 @@ fn relative_path(from_dir: &Path, to_rel: &Path) -> String {
     out.join("/")
 }
 
-fn page_title(rel: &Path, fm: Option<&Frontmatter>, body: &str) -> String {
+fn page_title(fm: Option<&Frontmatter>, body: &str, fallback: Option<&OsStr>) -> String {
     if let Some(title) = fm.and_then(|f| f.title.as_deref())
         && !title.is_empty()
     {
@@ -1144,10 +1146,16 @@ fn page_title(rel: &Path, fm: Option<&Frontmatter>, body: &str) -> String {
             }
         }
     }
-    rel.file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned()
+    fallback.unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// Splits a page into frontmatter and body. A page with broken frontmatter keeps
+/// its whole text as body, so it stays in the index instead of dropping out.
+fn split_page(text: &str) -> (Option<Frontmatter>, &str) {
+    match parse_markdown(text) {
+        Ok(parsed) => (parsed.frontmatter, parsed.body),
+        Err(_) => (None, text),
+    }
 }
 
 struct PageMeta {
@@ -1167,18 +1175,14 @@ fn scan_concept_pages(vault: &Path) -> Result<Vec<PageMeta>> {
         }
         let text =
             fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        let (frontmatter, body) = match parse_markdown(&text) {
-            Ok(parsed) => (parsed.frontmatter, parsed.body),
-            // Keep a page with broken frontmatter in the index instead of dropping it.
-            Err(_) => (None, text.as_str()),
-        };
+        let (frontmatter, body) = split_page(&text);
         let fm = frontmatter.as_ref();
         let activity_day = fm
             .and_then(|f| f.updated_at.as_deref().or(f.generated_at.as_deref()))
             .and_then(parse_timestamp_or_date)
             .map(|(_, d)| d);
         pages.push(PageMeta {
-            title: page_title(&rel, fm, body),
+            title: page_title(fm, body, rel.file_stem()),
             status: fm.and_then(|f| f.status),
             description: fm.and_then(|f| f.description.clone()),
             activity_day,
@@ -1186,6 +1190,91 @@ fn scan_concept_pages(vault: &Path) -> Result<Vec<PageMeta>> {
         });
     }
     Ok(pages)
+}
+
+/// One line of an index map: a page, or a nested folder collapsed to its
+/// `index.md`.
+struct IndexEntry<'a> {
+    rel: Cow<'a, Path>,
+    title: Cow<'a, str>,
+    /// Everything after the link.
+    suffix: String,
+}
+
+fn index_suffix(note: &str, description: Option<&str>) -> String {
+    match description {
+        Some(description) => format!("{note} — {}", escape_inline(description)),
+        None => note.to_string(),
+    }
+}
+
+/// Splits the pages under concept directory `dir` into index map lines and
+/// deprecated pages, each sorted by title. A direct subfolder with its own
+/// hand-written `index.md` becomes one line linking to it, which counts the pages
+/// below that aren't deprecated; none of those pages is listed.
+fn index_entries<'a>(
+    vault: &Path,
+    dir: &str,
+    pages: &'a [PageMeta],
+) -> Result<(Vec<IndexEntry<'a>>, Vec<&'a PageMeta>)> {
+    let mut entries = Vec::new();
+    let mut deprecated = Vec::new();
+    // Direct subfolders, with a live page count for those that have an `index.md`.
+    let mut folders: BTreeMap<&OsStr, Option<usize>> = BTreeMap::new();
+    for page in pages {
+        let Ok(inside) = page.rel.strip_prefix(dir) else {
+            continue;
+        };
+        let live = page.status != Some(DocStatus::Deprecated);
+        let mut parts = inside.iter();
+        if let (Some(folder), Some(_)) = (parts.next(), parts.next()) {
+            let count = folders.entry(folder).or_insert_with(|| {
+                let index = vault.join(dir).join(folder).join("index.md");
+                index.is_file().then_some(0)
+            });
+            if let Some(count) = count {
+                *count += usize::from(live);
+                continue;
+            }
+        }
+        if !live {
+            deprecated.push(page);
+            continue;
+        }
+        let draft = if page.status == Some(DocStatus::Draft) {
+            " (`draft`)"
+        } else {
+            ""
+        };
+        entries.push(IndexEntry {
+            rel: Cow::Borrowed(page.rel.as_path()),
+            title: Cow::Borrowed(page.title.as_str()),
+            suffix: index_suffix(draft, page.description.as_deref()),
+        });
+    }
+    for (folder, count) in folders {
+        let Some(count) = count else {
+            continue;
+        };
+        let rel = Path::new(dir).join(folder).join("index.md");
+        let path = vault.join(&rel);
+        let text =
+            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        let (frontmatter, body) = split_page(&text);
+        let fm = frontmatter.as_ref();
+        let plural = if count == 1 { "" } else { "s" };
+        entries.push(IndexEntry {
+            rel: Cow::Owned(rel),
+            title: Cow::Owned(page_title(fm, body, Some(folder))),
+            suffix: index_suffix(
+                &format!(" ({count} page{plural})"),
+                fm.and_then(|f| f.description.as_deref()),
+            ),
+        });
+    }
+    entries.sort_by_key(|e| e.title.to_lowercase());
+    deprecated.sort_by_key(|p| p.title.to_lowercase());
+    Ok((entries, deprecated))
 }
 
 fn generated_block(generator: Option<&str>) -> String {
@@ -1418,37 +1507,19 @@ description: Activity log and wiki updates for {d}.
     }
 
     // 3. Render subdirectory `index.md` files for populated OKF concept dirs and `daily/`.
-    let mut category_summaries: Vec<(&str, &str, Vec<&PageMeta>)> = Vec::new();
+    let mut category_summaries: Vec<(&str, &str, Vec<IndexEntry>)> = Vec::new();
     for &(dir, heading) in CONCEPT_DIRS {
-        let mut active: Vec<&PageMeta> = concept_pages
-            .iter()
-            .filter(|p| p.rel.starts_with(dir) && p.status != Some(DocStatus::Deprecated))
-            .collect();
-        let mut deprecated: Vec<&PageMeta> = concept_pages
-            .iter()
-            .filter(|p| p.rel.starts_with(dir) && p.status == Some(DocStatus::Deprecated))
-            .collect();
-        active.sort_by_key(|a| a.title.to_lowercase());
-        deprecated.sort_by_key(|a| a.title.to_lowercase());
+        let (entries, deprecated) = index_entries(vault, dir, &concept_pages)?;
 
-        if !active.is_empty() || !deprecated.is_empty() {
+        if !entries.is_empty() || !deprecated.is_empty() {
             let mut inner = String::new();
-            for page in &active {
-                let link = link_destination(&relative_path(Path::new(dir), &page.rel));
-                let draft = if page.status == Some(DocStatus::Draft) {
-                    " (`draft`)"
-                } else {
-                    ""
-                };
-                let desc = page
-                    .description
-                    .as_deref()
-                    .map(|s| format!(" — {}", escape_inline(s)))
-                    .unwrap_or_default();
+            for entry in &entries {
+                let link = link_destination(&relative_path(Path::new(dir), &entry.rel));
                 let _ = writeln!(
                     inner,
-                    "- [{}]({link}){draft}{desc}",
-                    escape_inline(&page.title)
+                    "- [{}]({link}){}",
+                    escape_inline(&entry.title),
+                    entry.suffix
                 );
             }
             if !deprecated.is_empty() {
@@ -1475,7 +1546,7 @@ title: {heading}
             let rendered = splice_marked(existing.as_deref(), "index", &inner, &default_doc);
             write_if_changed(&sub_index, &rendered, &mut report)?;
         }
-        category_summaries.push((dir, heading, active));
+        category_summaries.push((dir, heading, entries));
     }
 
     let mut daily_files: Vec<PathBuf> = collect_markdown_files(vault)
@@ -1536,31 +1607,22 @@ title: Daily logs
         root_inner.push('\n');
     }
 
-    for (dir, heading, pages) in &category_summaries {
-        if pages.is_empty() {
+    for (dir, heading, entries) in &category_summaries {
+        if entries.is_empty() {
             continue;
         }
         let _ = writeln!(
             root_inner,
             "## [{heading}]({dir}/index.md) ({})\n",
-            pages.len()
+            entries.len()
         );
-        for page in pages {
-            let link = link_destination(&page.rel.to_string_lossy());
-            let draft = if page.status == Some(DocStatus::Draft) {
-                " (`draft`)"
-            } else {
-                ""
-            };
-            let desc = page
-                .description
-                .as_deref()
-                .map(|s| format!(" — {}", escape_inline(s)))
-                .unwrap_or_default();
+        for entry in entries {
+            let link = link_destination(&entry.rel.to_string_lossy());
             let _ = writeln!(
                 root_inner,
-                "- [{}]({link}){draft}{desc}",
-                escape_inline(&page.title)
+                "- [{}]({link}){}",
+                escape_inline(&entry.title),
+                entry.suffix
             );
         }
         root_inner.push('\n');
@@ -1940,6 +2002,59 @@ mod tests {
         );
         let check = check_vault(&vault, "2026-12-29".parse().unwrap()).unwrap();
         assert_eq!(check.error_count(), 0, "{:?}", check.issues);
+    }
+
+    #[test]
+    fn render_collapses_nested_folders_that_have_their_own_index() {
+        let vault = temp_vault("nested");
+        let write = |rel: &str, text: &str| {
+            let path = vault.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        let course = "---\ntitle: LLM course\ndescription: How models work.\n---\n\n# Contents\n\n- [Tokens](tokens.md)\n";
+        write("concepts/llm/index.md", course);
+        for (rel, title) in [
+            ("concepts/alpha.md", "Alpha"),
+            ("concepts/llm/tokens.md", "Tokens"),
+            ("concepts/llm/softmax.md", "Softmax"),
+            ("concepts/llm/attention.md", "Attention"),
+            ("concepts/llm/extra/cache.md", "KV cache"),
+            ("concepts/misc/zeta.md", "Zeta"),
+        ] {
+            write(rel, &format!("---\ntype: concept\n---\n\n# {title}\n"));
+        }
+        write(
+            "concepts/llm/old.md",
+            "---\ntype: concept\nstatus: deprecated\n---\n\n# Old\n",
+        );
+
+        let entries = Store::new(vault.join("data"), "hyperion".into())
+            .load()
+            .unwrap();
+        render_vault(&vault, &entries, None).unwrap();
+
+        let sub_index = fs::read_to_string(vault.join("concepts/index.md")).unwrap();
+        assert!(
+            sub_index.contains(
+                "<!-- nota:begin index -->\n- [Alpha](alpha.md)\n- [LLM course](llm/index.md) (4 pages) — How models work.\n- [Zeta](misc/zeta.md)\n<!-- nota:end index -->"
+            ),
+            "{sub_index}"
+        );
+        let root_index = fs::read_to_string(vault.join("index.md")).unwrap();
+        assert!(
+            root_index.contains(
+                "## [Concepts](concepts/index.md) (3)\n\n- [Alpha](concepts/alpha.md)\n- [LLM course](concepts/llm/index.md) (4 pages) — How models work.\n- [Zeta](concepts/misc/zeta.md)\n<!-- nota:end index -->"
+            ),
+            "{root_index}"
+        );
+        assert_eq!(
+            fs::read_to_string(vault.join("concepts/llm/index.md")).unwrap(),
+            course
+        );
+
+        let second = render_vault(&vault, &entries, None).unwrap();
+        assert!(second.written.is_empty(), "{:?}", second.written);
     }
 
     #[test]

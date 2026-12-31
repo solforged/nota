@@ -29,6 +29,8 @@ It combines three layers in one binary:
     state/compiler-status.json      single-writer compiler watermarks and health status
 ```
 
+The rendered `index.md` maps list the pages under each concept directory, including nested ones. A direct subfolder with its own hand-written `index.md` (such as `concepts/llm/index.md`) instead gets one line linking to it, with its title, `description`, and count of pages that aren't deprecated; `nota render` never changes that file.
+
 The vault is `$NOTA_DIR`, else `$MEMORY_DIR`, else `~/wiki`.
 
 Each host only appends to its own monthly JSONL files (`data/log/`, `data/reviews/`, `data/digest/`), while one designated host (`amarna`) owns scheduled `nota render` and background compilation so Obsidian Sync (`ob` with `unsupported` file types enabled) avoids merge conflicts. Raw agent transcripts stay local on the machine that created them.
